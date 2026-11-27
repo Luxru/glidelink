@@ -1507,6 +1507,32 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "manual transport latency measurement"]
+    fn measure_loopback_input_latency() {
+        let controller = Controller::new();
+        let (_agent, rx) = controller.agent(0x61);
+        controller.send(0x61, active());
+        recv_matching(&rx, |m| matches!(m, InputMsg::Reconcile(s) if s.active));
+        let mut samples = Vec::new();
+        for i in 1..=100 {
+            let x = i as f32 / 101.0;
+            let started = Instant::now();
+            controller.send(0x61, pointer(x, 0.5));
+            recv_matching(
+                &rx,
+                |m| matches!(m, InputMsg::Pointer(p) if (p.x - x).abs() < 0.001),
+            );
+            samples.push(started.elapsed().as_secs_f64() * 1000.0);
+            thread::sleep(Duration::from_millis(4));
+        }
+        samples.sort_by(f64::total_cmp);
+        println!(
+            "loopback capture -> injection queue: p50={:.2}ms p95={:.2}ms max={:.2}ms",
+            samples[50], samples[95], samples[99]
+        );
+    }
+
+    #[test]
     fn two_agents_route_positions_and_semantics_in_order() {
         let controller = Controller::new();
         let (agent1, rx1) = controller.agent(0x21);
