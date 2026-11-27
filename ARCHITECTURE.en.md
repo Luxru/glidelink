@@ -19,6 +19,10 @@ Application 0.1.0, protocol v3, unreleased. The controller captures and routes i
 
 Each agent uses one input TCP connection with `TCP_NODELAY`. SPAKE2 derives keys, ChaCha20-Poly1305 encrypts messages, and contiguous sequence numbers verify order.
 
+A shared Tokio runtime drives TCP readiness and timers for both input and clipboard sockets. Native capture sends through a synchronous, nonblocking Tokio unbounded channel, waking the controller immediately. Connection workers wait for input, accept/read/write readiness, or a pointer/status deadline instead of sleeping and checking every socket each millisecond. PAKE connect/handshake deadlines and reconnect backoff use Tokio timers; native stop flags are checked at most every 10 ms while waiting.
+
+Native input hooks/injection, clipboard access, and disk work retain their dedicated threads. Those threads drive their async network futures alongside the shared I/O driver, keeping blocking platform operations off the runtime worker. Partial headers, bodies, and writes remain in the bounded framer across waits and cancellation. Clipboard body pacing remains 2 ms while sending; idle clipboard workers wait for readiness or their next control check. Wire protocol v3 is unchanged by this migration. Windows → macOS hardware validation remains pending for screen switching, modifier release, and clipboard paste.
+
 Frames contain a big-endian `u16` length followed by a protocol packet, limited to 1024 bytes. The handshake is `HELLO → ACCEPT → CONFIRM → CONFIRM_ACK`; input is processed only after authentication.
 
 The controller sends heartbeats every 100 ms to the active target and every 500 ms to other agents. Agents send every 500 ms; 3 seconds without messages ends the connection. Send queues have capacity and timeout limits. Logs report queue state and injection timing; the UI shows RTT and RTT variation, without estimating IP packet loss.
@@ -48,7 +52,7 @@ Protocol v3 carries the controller hostname in the encrypted `CONFIRM_ACK`. Iden
 
 - `clipboard/`: native clipboard, file manifests, temporary cache, and separate encrypted transfers.
 - `input/`: platform capture, shared input messages, and injection.
-- `net/`: sessions, handshake, TCP framing, encryption, and heartbeat.
+- `net/`: sessions, handshake, TCP framing, encryption, heartbeat, and the shared Tokio I/O driver.
 - `layout.rs`: world coordinates, routing, and layout.
 - `config.rs`, `state.rs`: settings and runtime lifecycle.
 - `tray.rs`: left-click restores the main window; the right-click menu offers About and Quit, with labels following the UI language. macOS uses an SF Symbol template image; closing the main window switches to Accessory activation policy to hide its Dock icon, and restoring it switches back to Regular. About preloads in a hidden Webview at startup, displays only after content is ready, and hides on close. A separate lightweight command supplies version, build, and system information.

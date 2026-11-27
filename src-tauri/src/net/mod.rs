@@ -1,3 +1,4 @@
+pub(crate) mod io_runtime;
 mod metrics;
 pub mod protocol;
 pub(crate) mod stream;
@@ -15,6 +16,7 @@ use crate::layout::{
 };
 use crate::profiles::ControllerStore;
 use crate::status::{PeerStatus, ScreenInfo, Status};
+#[cfg(test)]
 use crossbeam_channel::Receiver;
 use metrics::RttEstimator;
 use protocol::{
@@ -27,15 +29,18 @@ use rand::RngCore;
 use serde::Serialize;
 use spake2::{Ed25519Group, Identity, Password, Spake2};
 use std::collections::HashMap;
+use std::future::{poll_fn, Future};
 use std::io::ErrorKind;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+#[cfg(test)]
+use std::net::TcpStream;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::task::Poll;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use stream::FramedStream;
 
-const POLL_INTERVAL: Duration = Duration::from_millis(1);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 const PING_ACTIVE_INTERVAL: Duration = Duration::from_millis(100);
@@ -495,7 +500,7 @@ impl PendingConnection {
 }
 
 struct Hub {
-    listener: TcpListener,
+    listener: tokio::net::TcpListener,
     pairing_code: String,
     local_screen: ScreenInfo,
     local_device: DeviceId,
@@ -548,37 +553,36 @@ impl Hub {
         }
     }
 
-    fn accept_connections(&mut self) {
-        // Limit work per pass so connection attempts cannot starve input.
-        for _ in 0..MAX_PENDING {
-            match self.listener.accept() {
-                Ok((socket, addr)) => {
-                    if self.pending.len() >= MAX_PENDING
-                        || !self
-                            .limiters
-                            .entry(addr.ip())
-                            .or_insert_with(PakeLimiter::new)
-                            .allow()
-                    {
-                        continue;
-                    }
-                    match FramedStream::new(socket, self.status.clone()) {
-                        Ok(wire) => self.pending.push(PendingConnection {
-                            wire,
-                            addr,
-                            created: Instant::now(),
-                            auth: None,
-                        }),
-                        Err(e) => log::debug!("TCP setup failed: {e}"),
-                    }
-                }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                Err(e) => {
-                    log::warn!("TCP accept failed: {e}");
-                    break;
-                }
-            }
+    fn accept_connection(&mut self, socket: tokio::net::TcpStream, addr: SocketAddr) {
+        if self.pending.len() >= MAX_PENDING
+            || !self
+                .limiters
+                .entry(addr.ip())
+                .or_insert_with(PakeLimiter::new)
+                .allow()
+        {
+            return;
         }
+        match FramedStream::from_async(socket, self.status.clone(), stream::MAX_FRAME) {
+            Ok(wire) => self.pending.push(PendingConnection {
+                wire,
+                addr,
+                created: Instant::now(),
+                auth: None,
+            }),
+            Err(e) => log::debug!("TCP setup failed: {e}"),
+        }
+    }
+
+    fn wait_delay(&self) -> Duration {
+        let now = Instant::now();
+        self.peers
+            .values()
+            .filter(|peer| peer.pending_pointer.is_some())
+            .map(|peer| {
+                (peer.last_move + pointer_interval(&peer.link.rtt)).saturating_duration_since(now)
+            })
+            .fold(io_runtime::CONTROL_CHECK, Duration::min)
     }
 
     fn promote(&mut self, mut pending: PendingConnection) -> NetResult<()> {
@@ -727,7 +731,6 @@ impl Hub {
     }
 
     fn poll(&mut self) {
-        self.accept_connections();
         for mut pending in std::mem::take(&mut self.pending) {
             match pending.poll(
                 &self.pairing_code,
@@ -776,16 +779,14 @@ pub fn start_controller(
     config: &AppConfig,
     config_handle: ConfigHandle,
     layout: LayoutStore,
-    capture_rx: Receiver<CaptureMsg>,
+    capture_rx: input::CaptureReceiver,
     stop: Arc<AtomicBool>,
     status: Status,
     clipboard: Option<clipboard::Context>,
 ) -> NetResult<JoinHandle<()>> {
     let ip = config.local_ipv4()?;
     let (listener, pairing_code) = bind_listener(ip, &config.last_invite)?;
-    listener
-        .set_nonblocking(true)
-        .map_err(|e| error::detail("E_NET_SOCKET", e))?;
+    let listener = io_runtime::listener(listener).map_err(|e| error::detail("E_NET_SOCKET", e))?;
     if let Err(e) = config_handle.update(|c| {
         c.last_invite = pairing_code.clone();
         Ok(())
@@ -834,11 +835,11 @@ pub fn start_controller(
     log::info!("controller listening on {ip} via TCP");
     thread::Builder::new()
         .name("rx-switch-controller-hub".into())
-        .spawn(move || run_hub(hub, capture_rx, stop))
+        .spawn(move || io_runtime::run(run_hub(hub, capture_rx, stop)))
         .map_err(|e| error::detail("E_NET_THREAD", e))
 }
 
-fn run_hub(mut hub: Hub, capture_rx: Receiver<CaptureMsg>, stop: Arc<AtomicBool>) {
+async fn run_hub(mut hub: Hub, mut capture_rx: input::CaptureReceiver, stop: Arc<AtomicBool>) {
     crate::sched::boost_current_thread();
     let _guard = crate::sched::SessionGuard::begin();
     while !stop.load(Ordering::Acquire) {
@@ -850,7 +851,43 @@ fn run_hub(mut hub: Hub, capture_rx: Receiver<CaptureMsg>, stop: Arc<AtomicBool>
             }
         }
         hub.poll();
-        thread::sleep(POLL_INTERVAL);
+        enum Wake {
+            Capture(Option<CaptureMsg>),
+            Network(std::io::Result<Option<(tokio::net::TcpStream, SocketAddr)>>),
+        }
+        let wake = {
+            let streams = hub
+                .pending
+                .iter()
+                .map(|pending| &pending.wire)
+                .chain(hub.peers.values().map(|peer| &peer.link.wire));
+            let mut network = std::pin::pin!(io_runtime::wait_io(
+                Some(&hub.listener),
+                streams,
+                hub.wait_delay()
+            ));
+            poll_fn(|cx| {
+                if let Poll::Ready(message) = capture_rx.poll_recv(cx) {
+                    return Poll::Ready(Wake::Capture(message));
+                }
+                network.as_mut().poll(cx).map(Wake::Network)
+            })
+            .await
+        };
+        match wake {
+            Wake::Capture(Some(message)) => hub.handle_capture(message),
+            Wake::Network(Ok(Some((socket, addr)))) => hub.accept_connection(socket, addr),
+            Wake::Network(Ok(None)) => {}
+            Wake::Network(Err(e)) => {
+                hub.status.set_error("E_NET_SOCKET", Some(e.to_string()));
+                stop.store(true, Ordering::Release);
+                break;
+            }
+            Wake::Capture(None) => {
+                stop.store(true, Ordering::Release);
+                break;
+            }
+        }
     }
     hub.shutdown();
     hub.layout.update(|layout| {
@@ -860,6 +897,7 @@ fn run_hub(mut hub: Hub, capture_rx: Receiver<CaptureMsg>, stop: Arc<AtomicBool>
         true
     });
     hub.status.update(|s| {
+        s.running = false;
         s.connected = false;
         s.remote_active = false;
         s.peer = None;
@@ -869,7 +907,7 @@ fn run_hub(mut hub: Hub, capture_rx: Receiver<CaptureMsg>, stop: Arc<AtomicBool>
 }
 
 /// Wait only during PAKE. Normal traffic uses the same nonblocking framing.
-fn wait_packet(
+async fn wait_packet(
     wire: &mut FramedStream,
     stop: &AtomicBool,
     deadline: Instant,
@@ -883,12 +921,18 @@ fn wait_packet(
         if let Some(packet) = wire.read_packet().map_err(|e| e.to_string())? {
             return Ok(packet);
         }
-        thread::sleep(POLL_INTERVAL);
+        wire.wait_ready(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .min(io_runtime::CONTROL_CHECK),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
     }
     Err("stopped".into())
 }
 
-fn connect_agent(
+async fn connect_agent_async(
     controller: SocketAddr,
     code: &str,
     local_screen: ScreenInfo,
@@ -901,10 +945,15 @@ fn connect_agent(
     if remaining.is_zero() || stop.load(Ordering::Acquire) {
         return Err(error::code("NET_TIMEOUT"));
     }
-    let socket = TcpStream::connect_timeout(&controller, CONNECT_TIMEOUT.min(remaining))
-        .map_err(|e| error::detail("NET_NO_RESPONSE", e))?;
-    let mut wire =
-        FramedStream::new(socket, status.clone()).map_err(|e| error::detail("E_NET_SOCKET", e))?;
+    let socket = io_runtime::connect(
+        controller,
+        deadline.min(Instant::now() + CONNECT_TIMEOUT),
+        stop,
+    )
+    .await
+    .map_err(|e| error::detail("NET_NO_RESPONSE", e))?;
+    let mut wire = FramedStream::from_async(socket, status.clone(), stream::MAX_FRAME)
+        .map_err(|e| error::detail("E_NET_SOCKET", e))?;
     let sid = random_sid();
     let (pake, hello_msg) = Spake2::<Ed25519Group>::start_b(
         &Password::new(code.as_bytes()),
@@ -921,7 +970,7 @@ fn connect_agent(
     let hello_packet = build_pake_hello(&hello, &hello_msg);
     wire.queue(hello_packet.clone())
         .map_err(|e| e.to_string())?;
-    let accept_packet = wait_packet(&mut wire, stop, deadline)?;
+    let accept_packet = wait_packet(&mut wire, stop, deadline).await?;
     let (accept, accept_msg) =
         parse_pake_accept(&accept_packet, &sid).map_err(|e| e.to_string())?;
     let shared = pake
@@ -932,7 +981,7 @@ fn connect_agent(
     let mut session = Session::from_keys(&c2a, &a2c, sid, Side::Agent);
     wire.queue(session.encrypt_packet(TYPE_CONFIRM, CONFIRM_PAYLOAD))
         .map_err(|e| e.to_string())?;
-    let ack = wait_packet(&mut wire, stop, deadline)?;
+    let ack = wait_packet(&mut wire, stop, deadline).await?;
     let (kind, payload) = session.decrypt_packet(&ack).map_err(|e| e.to_string())?;
     if kind != TYPE_CONFIRM_ACK {
         return Err(error::code("E_PAKE"));
@@ -969,6 +1018,7 @@ fn start_agent_with_policy(
     services: AgentServices,
     retry: AgentRetryPolicy,
 ) -> NetResult<JoinHandle<()>> {
+    io_runtime::handle().map_err(|e| error::detail("E_NET_THREAD", e))?;
     let invite = Invite::decode(pairing_code).map_err(|_| error::code("E_PAIRING_CODE"))?;
     let controller = SocketAddr::new(IpAddr::V4(invite.ip), invite.port);
     let code = invite::normalize_code(pairing_code);
@@ -997,84 +1047,86 @@ fn start_agent_with_policy(
     thread::Builder::new()
         .name("rx-switch-agent-connect".into())
         .spawn(move || {
-            crate::sched::boost_current_thread();
-            let _guard = crate::sched::SessionGuard::begin();
-            let mut deadline = Instant::now() + retry.connect_window;
-            let mut last_error = None;
-            while !stop.load(Ordering::Acquire) && Instant::now() < deadline {
-                let result = connect_agent(
-                    controller,
-                    &code,
-                    local_screen,
-                    local_device,
-                    &stop,
-                    &status,
-                    deadline,
-                )
-                .and_then(|(link, accept, hostname)| {
-                    if let Some(store) = &services.controllers {
-                        if let Err(e) = store.remember(accept.device_id, &hostname, &code) {
-                            log::warn!("could not save controller: {e}");
-                            status.update(|s| s.controller_error = Some(e));
-                        }
-                    }
-                    let result = run_agent(
-                        link,
-                        accept,
+            io_runtime::run(async move {
+                crate::sched::boost_current_thread();
+                let _guard = crate::sched::SessionGuard::begin();
+                let mut deadline = Instant::now() + retry.connect_window;
+                let mut last_error = None;
+                while !stop.load(Ordering::Acquire) && Instant::now() < deadline {
+                    let result = match connect_agent_async(
                         controller,
-                        &inject_tx,
+                        &code,
+                        local_screen,
+                        local_device,
                         &stop,
                         &status,
-                        services.clipboard.clone(),
-                    );
-                    // A working authenticated link gets a longer recovery
-                    // window after it disconnects. Failed attempts never extend
-                    // either deadline, including stalled handshakes.
-                    deadline = Instant::now() + retry.reconnect_window;
-                    result
-                });
-                // Reset before backoff, including authentication/transport failures.
-                let _ = inject_tx.send(InputMsg::Reset);
-                status.update(|s| {
-                    s.connected = false;
-                    s.remote_active = false;
-                    s.latency_ms = None;
-                    s.jitter_ms = None;
-                    s.input_interval_ms = None;
-                    s.packet_loss_percent = None;
-                    s.remote_screen = None;
-                    s.peer_platform = None;
-                    s.devices.clear();
-                    s.target_device = None;
-                });
-                if let Err(e) = result {
-                    log::debug!("agent connection ended: {e}");
-                    if !stop.load(Ordering::Acquire) {
-                        last_error = Some(e.clone());
-                        status.set_error("NET_PEER_DISCONNECTED", Some(e));
+                        deadline,
+                    )
+                    .await
+                    {
+                        Ok((link, accept, hostname)) => {
+                            if let Some(store) = &services.controllers {
+                                if let Err(e) = store.remember(accept.device_id, &hostname, &code) {
+                                    log::warn!("could not save controller: {e}");
+                                    status.update(|s| s.controller_error = Some(e));
+                                }
+                            }
+                            let result = run_agent(
+                                link,
+                                accept,
+                                controller,
+                                &inject_tx,
+                                &stop,
+                                &status,
+                                services.clipboard.clone(),
+                            )
+                            .await;
+                            deadline = Instant::now() + retry.reconnect_window;
+                            result
+                        }
+                        Err(error) => Err(error),
+                    };
+                    // Reset before backoff, including authentication/transport failures.
+                    let _ = inject_tx.send(InputMsg::Reset);
+                    status.update(|s| {
+                        s.connected = false;
+                        s.remote_active = false;
+                        s.latency_ms = None;
+                        s.jitter_ms = None;
+                        s.input_interval_ms = None;
+                        s.packet_loss_percent = None;
+                        s.remote_screen = None;
+                        s.peer_platform = None;
+                        s.devices.clear();
+                        s.target_device = None;
+                    });
+                    if let Err(e) = result {
+                        log::debug!("agent connection ended: {e}");
+                        if !stop.load(Ordering::Acquire) {
+                            last_error = Some(e.clone());
+                            status.set_error("NET_PEER_DISCONNECTED", Some(e));
+                        }
                     }
+                    let retry_at = (Instant::now() + retry.retry_delay).min(deadline);
+                    io_runtime::pause_until(retry_at, &stop).await;
                 }
-                let retry_at = (Instant::now() + retry.retry_delay).min(deadline);
-                while !stop.load(Ordering::Acquire) && Instant::now() < retry_at {
-                    thread::sleep(POLL_INTERVAL);
-                }
-            }
-            let expired = !stop.load(Ordering::Acquire);
-            let _ = inject_tx.send(InputMsg::Reset);
-            stop.store(true, Ordering::Release);
-            status.finish_session(
-                if expired {
-                    Some("NET_CONNECTION_EXPIRED")
-                } else {
-                    None
-                },
-                if expired { last_error } else { None },
-            );
+                let expired = !stop.load(Ordering::Acquire);
+                let _ = inject_tx.send(InputMsg::Reset);
+                stop.store(true, Ordering::Release);
+                status.finish_session(
+                    if expired {
+                        Some("NET_CONNECTION_EXPIRED")
+                    } else {
+                        None
+                    },
+                    if expired { last_error } else { None },
+                );
+            })
         })
         .map_err(|e| error::detail("E_NET_THREAD", e))
 }
 
-fn run_agent(
+async fn run_agent(
     mut link: Link,
     accept: Handshake,
     controller: SocketAddr,
@@ -1170,7 +1222,10 @@ fn run_agent(
             });
             last_status = now;
         }
-        thread::sleep(POLL_INTERVAL);
+        link.wire
+            .wait_ready(io_runtime::CONTROL_CHECK)
+            .await
+            .map_err(|e| e.to_string())?;
     }
     clipboard_gate.set(0);
     drop(clipboard_worker);
@@ -1184,8 +1239,22 @@ mod tests {
     use super::*;
     use crate::config::Role;
     use crate::input::{keymap::KeyState, BUTTON_LEFT};
-    use crossbeam_channel::{unbounded, Sender};
+    use crossbeam_channel::unbounded;
     use std::path::PathBuf;
+
+    fn connect_agent(
+        controller: SocketAddr,
+        code: &str,
+        screen: ScreenInfo,
+        device: DeviceId,
+        stop: &AtomicBool,
+        status: &Status,
+        deadline: Instant,
+    ) -> NetResult<(Link, Handshake, String)> {
+        io_runtime::run(connect_agent_async(
+            controller, code, screen, device, stop, status, deadline,
+        ))
+    }
 
     fn device(byte: u8) -> DeviceId {
         [byte; 16]
@@ -1271,7 +1340,7 @@ mod tests {
 
     struct Controller {
         worker: Worker,
-        tx: Sender<CaptureMsg>,
+        tx: input::CaptureSender,
         code: String,
         path: PathBuf,
         layout: LayoutStore,
@@ -1300,7 +1369,7 @@ mod tests {
                 },
                 vec![],
             ));
-            let (tx, rx) = unbounded();
+            let (tx, rx) = input::capture_channel();
             let stop = Arc::new(AtomicBool::new(false));
             let status = Status::new(None);
             let join = start_controller(
@@ -1844,6 +1913,15 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn closing_capture_channel_stops_the_controller_session() {
+        let mut controller = Controller::new();
+        let (replacement, _unused) = input::capture_channel();
+        drop(std::mem::replace(&mut controller.tx, replacement));
+        assert!(wait_until(|| !controller.worker.status.snapshot().running));
+        assert!(controller.worker.stop.load(Ordering::Acquire));
     }
 
     #[test]

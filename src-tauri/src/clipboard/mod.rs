@@ -4,6 +4,7 @@ mod content;
 mod native;
 
 use crate::config::ConfigHandle;
+use crate::net::io_runtime;
 use crate::net::protocol::{Session, Side};
 use crate::net::stream::FramedStream;
 use crate::status::Status;
@@ -12,7 +13,9 @@ use native::{Backend, Native};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::io::Read;
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+#[cfg(test)]
+use std::net::TcpStream;
+use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -136,7 +139,6 @@ impl Worker {
 
     pub fn listen(ip: IpAddr, context: Context, gate: Gate) -> Result<(Self, Offer), String> {
         let listener = TcpListener::bind((ip, 0)).map_err(|e| e.to_string())?;
-        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
         let mut offer = Offer {
             port: listener.local_addr().map_err(|e| e.to_string())?.port(),
             sid: rand::random(),
@@ -145,97 +147,25 @@ impl Worker {
         };
         rand::rngs::OsRng.fill_bytes(&mut offer.c2a);
         rand::rngs::OsRng.fill_bytes(&mut offer.a2c);
-        let credentials = offer.clone();
+        let listener = io_runtime::listener(listener).map_err(|e| e.to_string())?;
         let worker = Self::spawn(
             context,
             gate,
-            move |context, stop| {
-                let deadline = Instant::now() + Duration::from_secs(10);
-                let mut candidates = Vec::new();
-                while !stop.load(Ordering::Acquire) && Instant::now() < deadline {
-                    // Bound unauthenticated connections and never let one stalled
-                    // client prevent the real peer from proving its session key.
-                    if let Ok((socket, _)) = listener.accept() {
-                        if candidates.len() < 8 {
-                            candidates.push((
-                                FramedStream::with_max_frame(socket, context.status.clone(), FRAME)
-                                    .map_err(|e| e.to_string())?,
-                                credentials.cipher(Side::Controller),
-                            ));
-                        }
-                    }
-                    let mut index = 0;
-                    while index < candidates.len() {
-                        let result = candidates[index].0.read_packet();
-                        match result {
-                            Ok(Some(packet)) => {
-                                let (mut wire, mut cipher) = candidates.swap_remove(index);
-                                if cipher
-                                    .decrypt_packet(&packet)
-                                    .is_ok_and(|(kind, payload)| kind == HELLO && payload == PROOF)
-                                {
-                                    wire.queue(cipher.encrypt_packet(ACK, PROOF))
-                                        .map_err(|e| e.to_string())?;
-                                    return Ok((wire, cipher));
-                                }
-                            }
-                            Err(_) => {
-                                candidates.swap_remove(index);
-                            }
-                            Ok(None) => {
-                                index += 1;
-                            }
-                        }
-                    }
-                    thread::sleep(Duration::from_millis(2));
-                }
-                Err("clipboard authentication timed out".into())
-            },
+            Connection::Listen(listener, offer.clone()),
             Side::Controller,
         )?;
         Ok((worker, offer))
     }
 
     pub fn connect(ip: IpAddr, offer: Offer, context: Context, gate: Gate) -> Result<Self, String> {
-        Self::spawn(
-            context,
-            gate,
-            move |context, stop| {
-                let socket = TcpStream::connect_timeout(
-                    &SocketAddr::new(ip, offer.port),
-                    Duration::from_millis(500),
-                )
-                .map_err(|e| e.to_string())?;
-                let mut wire = FramedStream::with_max_frame(socket, context.status.clone(), FRAME)
-                    .map_err(|e| e.to_string())?;
-                let mut cipher = offer.cipher(Side::Agent);
-                wire.queue(cipher.encrypt_packet(HELLO, PROOF))
-                    .map_err(|e| e.to_string())?;
-                let deadline = Instant::now() + Duration::from_secs(5);
-                while !stop.load(Ordering::Acquire) && Instant::now() < deadline {
-                    wire.flush().map_err(|e| e.to_string())?;
-                    if let Some(packet) = wire.read_packet().map_err(|e| e.to_string())? {
-                        let (kind, payload) =
-                            cipher.decrypt_packet(&packet).map_err(|e| e.to_string())?;
-                        if kind != ACK || payload != PROOF {
-                            return Err("invalid clipboard authentication".into());
-                        }
-                        return Ok((wire, cipher));
-                    }
-                    thread::sleep(Duration::from_millis(2));
-                }
-                Err("clipboard authentication timed out".into())
-            },
-            Side::Agent,
-        )
+        io_runtime::handle().map_err(|e| e.to_string())?;
+        Self::spawn(context, gate, Connection::Connect(ip, offer), Side::Agent)
     }
 
     fn spawn(
         context: Context,
         gate: Gate,
-        connect: impl FnOnce(&Context, &AtomicBool) -> Result<(FramedStream, Session), String>
-            + Send
-            + 'static,
+        connection: Connection,
         side: Side,
     ) -> Result<Self, String> {
         let stop = Arc::new(AtomicBool::new(false));
@@ -254,9 +184,10 @@ impl Worker {
         let join = thread::Builder::new()
             .name("rx-switch-clipboard".into())
             .spawn(move || {
-                let result = connect(&context, &stopping).and_then(|(wire, cipher)| {
+                let result = io_runtime::run(async {
+                    let (wire, cipher) = connection.authenticate(&context, &stopping).await?;
                     let backend = Native::new()?;
-                    sync(wire, cipher, side, &context, &gate, &stopping, backend)
+                    sync(wire, cipher, side, &context, &gate, &stopping, backend).await
                 });
                 if let Err(e) = result {
                     if !stopping.load(Ordering::Acquire) && gate.epoch() != 0 {
@@ -270,6 +201,101 @@ impl Worker {
             join: Some(join),
             retired,
         })
+    }
+}
+
+enum Connection {
+    Listen(tokio::net::TcpListener, Offer),
+    Connect(IpAddr, Offer),
+}
+
+impl Connection {
+    async fn authenticate(
+        self,
+        context: &Context,
+        stop: &AtomicBool,
+    ) -> Result<(FramedStream, Session), String> {
+        match self {
+            Self::Listen(listener, credentials) => {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                let mut candidates: Vec<(FramedStream, Session)> = Vec::new();
+                while !stop.load(Ordering::Acquire) && Instant::now() < deadline {
+                    let mut index = 0;
+                    while index < candidates.len() {
+                        match candidates[index].0.read_packet() {
+                            Ok(Some(packet)) => {
+                                let (mut wire, mut cipher) = candidates.swap_remove(index);
+                                if cipher
+                                    .decrypt_packet(&packet)
+                                    .is_ok_and(|(kind, payload)| kind == HELLO && payload == PROOF)
+                                {
+                                    wire.queue(cipher.encrypt_packet(ACK, PROOF))
+                                        .map_err(|e| e.to_string())?;
+                                    wire.flush_until(deadline, stop)
+                                        .await
+                                        .map_err(|e| e.to_string())?;
+                                    return Ok((wire, cipher));
+                                }
+                            }
+                            Err(_) => {
+                                candidates.swap_remove(index);
+                            }
+                            Ok(None) => {
+                                index += 1;
+                            }
+                        }
+                    }
+                    let ready = io_runtime::wait_io(
+                        Some(&listener),
+                        candidates.iter().map(|(wire, _)| wire),
+                        io_runtime::CONTROL_CHECK,
+                    )
+                    .await;
+                    match ready {
+                        Ok(Some((socket, _))) if candidates.len() < 8 => candidates.push((
+                            FramedStream::from_async(socket, context.status.clone(), FRAME)
+                                .map_err(|e| e.to_string())?,
+                            credentials.cipher(Side::Controller),
+                        )),
+                        Ok(_) => {}
+                        // A failed authentication candidate must not kill the
+                        // listener; its next read removes just that candidate.
+                        Err(e) => return Err(e.to_string()),
+                    }
+                }
+                Err("clipboard authentication timed out".into())
+            }
+            Self::Connect(ip, offer) => {
+                let socket = io_runtime::connect(
+                    SocketAddr::new(ip, offer.port),
+                    Instant::now() + Duration::from_millis(500),
+                    stop,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+                let mut wire = FramedStream::from_async(socket, context.status.clone(), FRAME)
+                    .map_err(|e| e.to_string())?;
+                let mut cipher = offer.cipher(Side::Agent);
+                wire.queue(cipher.encrypt_packet(HELLO, PROOF))
+                    .map_err(|e| e.to_string())?;
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !stop.load(Ordering::Acquire) && Instant::now() < deadline {
+                    wire.flush().map_err(|e| e.to_string())?;
+                    if let Some(packet) = wire.read_packet().map_err(|e| e.to_string())? {
+                        let (kind, payload) =
+                            cipher.decrypt_packet(&packet).map_err(|e| e.to_string())?;
+                        if kind != ACK || payload != PROOF {
+                            return Err("invalid clipboard authentication".into());
+                        }
+                        return Ok((wire, cipher));
+                    }
+                    wire.wait_ready(io_runtime::CONTROL_CHECK)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+                Err("clipboard authentication timed out".into())
+            }
+        }
     }
 }
 
@@ -344,7 +370,7 @@ impl Incoming {
     }
 }
 
-fn sync(
+async fn sync(
     mut wire: FramedStream,
     mut cipher: Session,
     side: Side,
@@ -627,7 +653,12 @@ fn sync(
             last_heartbeat = now;
         }
         wire.flush().map_err(|e| e.to_string())?;
-        thread::sleep(Duration::from_millis(2));
+        let delay = if outgoing.is_some() && wire.queue_depth() < 2 {
+            Duration::from_millis(2)
+        } else {
+            io_runtime::CONTROL_CHECK
+        };
+        wire.wait_ready(delay).await.map_err(|e| e.to_string())?;
     }
 }
 
@@ -730,7 +761,7 @@ mod tests {
                 let stopping = stop.clone();
                 let cipher = offer.cipher(side);
                 workers.push(thread::spawn(move || {
-                    sync(
+                    io_runtime::run(sync(
                         FramedStream::with_max_frame(socket, context.status.clone(), FRAME)
                             .unwrap(),
                         cipher,
@@ -739,7 +770,7 @@ mod tests {
                         &gate,
                         &stopping,
                         backend,
-                    )
+                    ))
                 }));
             }
             Self {
@@ -936,6 +967,76 @@ mod tests {
             .cipher(Side::Controller)
             .decrypt_packet(&packet)
             .is_err());
+    }
+
+    #[test]
+    fn async_clipboard_authentication_rejects_a_bad_candidate_and_accepts_the_peer() {
+        let directory = tempfile::tempdir().unwrap();
+        let context = Context {
+            config: ConfigHandle::new(directory.path().join("settings.json"), AppConfig::default()),
+            status: Status::default(),
+            cache: Default::default(),
+            retired: Default::default(),
+            access: Default::default(),
+        };
+        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = socket.local_addr().unwrap();
+        let offer = Offer {
+            port: address.port(),
+            sid: rand::random(),
+            c2a: rand::random(),
+            a2c: rand::random(),
+        };
+        let listener = io_runtime::listener(socket).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_context = context.clone();
+        let stopping = stop.clone();
+        let credentials = offer.clone();
+        let server = thread::spawn(move || {
+            io_runtime::run(
+                Connection::Listen(listener, credentials).authenticate(&server_context, &stopping),
+            )
+        });
+        let bad = Offer {
+            c2a: [0; 32],
+            a2c: [0; 32],
+            ..offer.clone()
+        };
+        let mut rejected = FramedStream::with_max_frame(
+            TcpStream::connect(address).unwrap(),
+            context.status.clone(),
+            FRAME,
+        )
+        .unwrap();
+        rejected
+            .queue(bad.cipher(Side::Agent).encrypt_packet(HELLO, PROOF))
+            .unwrap();
+        io_runtime::run(rejected.flush_until(Instant::now() + Duration::from_secs(1), &stop))
+            .unwrap();
+        drop(rejected);
+        let (mut client, mut outgoing) =
+            io_runtime::run(Connection::Connect(address.ip(), offer).authenticate(&context, &stop))
+                .unwrap();
+        let (mut receiver, mut incoming) = server.join().unwrap().unwrap();
+        client
+            .queue(outgoing.encrypt_packet(DATA, b"Tokio clipboard"))
+            .unwrap();
+        io_runtime::run(async {
+            client
+                .flush_until(Instant::now() + Duration::from_secs(1), &stop)
+                .await
+                .unwrap();
+            loop {
+                if let Some(packet) = receiver.read_packet().unwrap() {
+                    assert_eq!(
+                        incoming.decrypt_packet(&packet).unwrap(),
+                        (DATA, b"Tokio clipboard".to_vec())
+                    );
+                    break;
+                }
+                receiver.wait_ready(Duration::from_secs(1)).await.unwrap();
+            }
+        });
     }
 
     #[test]

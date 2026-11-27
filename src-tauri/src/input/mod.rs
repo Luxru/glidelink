@@ -3,7 +3,7 @@ use crate::layout::{DeviceId, LayoutStore};
 use crate::status::ScreenInfo;
 use crate::status::Status;
 #[cfg(not(any(windows, target_os = "macos")))]
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::Receiver;
 use keymap::{adapt_modifier_hid, is_caps, is_modifier, KeyState};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -11,6 +11,13 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub(crate) mod keymap;
+
+pub type CaptureSender = tokio::sync::mpsc::UnboundedSender<CaptureMsg>;
+pub type CaptureReceiver = tokio::sync::mpsc::UnboundedReceiver<CaptureMsg>;
+
+pub fn capture_channel() -> (CaptureSender, CaptureReceiver) {
+    tokio::sync::mpsc::unbounded_channel()
+}
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
@@ -497,7 +504,7 @@ mod unsupported {
 
     pub fn start_capture(
         _shared: Arc<CaptureShared>,
-        _tx: Sender<CaptureMsg>,
+        _tx: CaptureSender,
     ) -> Result<CaptureHandle, String> {
         Err(crate::error::code("E_UNSUPPORTED"))
     }

@@ -1,6 +1,6 @@
 use crate::config::{AppConfig, ConfigHandle, Role};
 use crate::error;
-use crate::input::{self, CaptureHandle, CaptureMsg, CaptureShared, InputMsg};
+use crate::input::{self, CaptureHandle, CaptureShared, InputMsg};
 use crate::layout::{DevicePlacement, LayoutStore};
 use crate::net;
 use crate::status::{ScreenInfo, Status};
@@ -146,7 +146,7 @@ impl Engine {
                 let world = crate::layout::world_from_placements(local_screen, &config.layout, &[]);
                 let layout = LayoutStore::new(world);
                 let shared = CaptureShared::new(status.clone(), layout.clone());
-                let (tx, rx) = unbounded::<CaptureMsg>();
+                let (tx, rx) = input::capture_channel();
                 let net_handle = match net::start_controller(
                     config,
                     config_handle,

@@ -1,10 +1,11 @@
-//! Bounded, nonblocking TCP framing. A partial frame is never discarded.
+//! Bounded TCP framing over Tokio readiness. A partial frame is never discarded.
 use super::protocol::HEADER_LEN;
 use crate::status::Status;
 use std::collections::VecDeque;
-use std::io::{self, ErrorKind, Read, Write};
-use std::net::TcpStream;
+use std::io::{self, ErrorKind};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
+use tokio::net::TcpStream;
 
 pub const MAX_FRAME: usize = 1024;
 const MAX_QUEUED_FRAMES: usize = 128;
@@ -29,17 +30,29 @@ pub struct FramedStream {
 }
 
 impl FramedStream {
-    pub fn new(socket: TcpStream, status: Status) -> io::Result<Self> {
+    #[cfg(test)]
+    pub fn new(socket: std::net::TcpStream, status: Status) -> io::Result<Self> {
         Self::with_max_frame(socket, status, MAX_FRAME)
     }
 
+    #[cfg(test)]
     pub(crate) fn with_max_frame(
+        socket: std::net::TcpStream,
+        status: Status,
+        max_frame: usize,
+    ) -> io::Result<Self> {
+        socket.set_nonblocking(true)?;
+        let handle = super::io_runtime::handle()?;
+        let _entered = handle.enter();
+        Self::from_async(TcpStream::from_std(socket)?, status, max_frame)
+    }
+
+    pub(crate) fn from_async(
         socket: TcpStream,
         status: Status,
         max_frame: usize,
     ) -> io::Result<Self> {
         socket.set_nodelay(true)?;
-        socket.set_nonblocking(true)?;
         Ok(Self {
             socket,
             header: [0; 2],
@@ -104,7 +117,7 @@ impl FramedStream {
             ));
         }
         while let Some(frame) = self.writes.front_mut() {
-            match self.socket.write(&frame.bytes[frame.offset..]) {
+            match self.socket.try_write(&frame.bytes[frame.offset..]) {
                 Ok(0) => return Err(io::Error::from(ErrorKind::WriteZero)),
                 Ok(n) => {
                     frame.offset += n;
@@ -130,7 +143,7 @@ impl FramedStream {
             } else {
                 &mut self.body[self.body_read..]
             };
-            match self.socket.read(target) {
+            match self.socket.try_read(target) {
                 Ok(0) => return Err(io::Error::from(ErrorKind::UnexpectedEof)),
                 Ok(n) if self.header_read < 2 => {
                     self.header_read += n;
@@ -160,12 +173,55 @@ impl FramedStream {
             }
         }
     }
+
+    pub(crate) fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let readable = self.socket.poll_read_ready(cx);
+        let writable = if self.writes.is_empty() {
+            Poll::Pending
+        } else {
+            self.socket.poll_write_ready(cx)
+        };
+        match (readable, writable) {
+            (Poll::Ready(Err(e)), _) | (_, Poll::Ready(Err(e))) => Poll::Ready(Err(e)),
+            (Poll::Ready(Ok(())), _) | (_, Poll::Ready(Ok(()))) => Poll::Ready(Ok(())),
+            _ => Poll::Pending,
+        }
+    }
+
+    pub(crate) async fn wait_ready(&self, delay: Duration) -> io::Result<()> {
+        super::io_runtime::wait_io(None, [self], delay)
+            .await
+            .map(|_| ())
+    }
+
+    pub(crate) async fn flush_until(
+        &mut self,
+        deadline: Instant,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> io::Result<()> {
+        while !self.writes.is_empty() {
+            if stop.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(io::Error::from(ErrorKind::Interrupted));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::from(ErrorKind::TimedOut));
+            }
+            self.flush()?;
+            if !self.writes.is_empty() {
+                self.wait_ready(remaining.min(super::io_runtime::CONTROL_CHECK))
+                    .await?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::TcpListener;
+    use std::io::Write;
+    use std::net::{TcpListener, TcpStream};
 
     fn pair() -> (TcpStream, FramedStream) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -244,5 +300,33 @@ mod tests {
         assert!(stream.queue(vec![0; HEADER_LEN]).is_err());
         stream.writes.front_mut().unwrap().queued = Instant::now() - MAX_QUEUE_AGE;
         assert_eq!(stream.flush().unwrap_err().kind(), ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn async_readiness_wakes_for_data_and_retains_a_partial_frame() {
+        let (mut sender, mut receiver) = pair();
+        sender.write_all(&[0]).unwrap();
+        super::super::io_runtime::run(async {
+            receiver.wait_ready(Duration::from_secs(1)).await.unwrap();
+            assert!(receiver.read_packet().unwrap().is_none());
+            let started = Instant::now();
+            receiver
+                .wait_ready(Duration::from_millis(25))
+                .await
+                .unwrap();
+            // An empty read queue must not wake merely because it is writable.
+            assert!(started.elapsed() >= Duration::from_millis(15));
+            let packet = vec![42; HEADER_LEN];
+            let sending = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(25));
+                sender.write_all(&[HEADER_LEN as u8]).unwrap();
+                sender.write_all(&packet).unwrap();
+            });
+            let started = Instant::now();
+            receiver.wait_ready(Duration::from_secs(2)).await.unwrap();
+            assert_eq!(read(&mut receiver), vec![42; HEADER_LEN]);
+            assert!(started.elapsed() < Duration::from_secs(1));
+            sending.join().unwrap();
+        });
     }
 }

@@ -1,8 +1,8 @@
 use super::{
     keymap::{hid_to_mac, is_caps, is_modifier, mac_to_hid, KeyState, CAPS_LOCK, KEY_DEFS},
-    plan_injection_batch, CaptureHandle, CaptureMsg, CaptureShared, InjectCursor, InjectStep,
-    InputEvent, InputMsg, KeyAction, KeyOwnership, KeyRepeater, PointerPosition, ReconcileState,
-    BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_X1, BUTTON_X2,
+    plan_injection_batch, CaptureHandle, CaptureMsg, CaptureSender, CaptureShared, InjectCursor,
+    InjectStep, InputEvent, InputMsg, KeyAction, KeyOwnership, KeyRepeater, PointerPosition,
+    ReconcileState, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_X1, BUTTON_X2,
 };
 use crate::error;
 use crate::layout::{
@@ -10,7 +10,7 @@ use crate::layout::{
     NormPoint, StepResult, WorldLayout, WorldPoint, REENTRY_COOLDOWN_MS,
 };
 use crate::status::{ScreenInfo, Status};
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::Receiver;
 use std::ffi::{c_char, c_void};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -537,7 +537,7 @@ impl ClickTracker {
 
 struct CaptureState {
     shared: Arc<CaptureShared>,
-    tx: Sender<CaptureMsg>,
+    tx: CaptureSender,
     bounds: CGRect,
     tap: CFMachPortRef,
     layout: LayoutStore,
@@ -602,7 +602,7 @@ impl CaptureState {
         else {
             return;
         };
-        let _ = self.tx.try_send(CaptureMsg {
+        let _ = self.tx.send(CaptureMsg {
             device,
             session: self.target_session,
             input: InputMsg::Pointer(PointerPosition {
@@ -616,7 +616,7 @@ impl CaptureState {
         let Some(device) = self.target else {
             return;
         };
-        let _ = self.tx.try_send(CaptureMsg {
+        let _ = self.tx.send(CaptureMsg {
             device,
             session: self.target_session,
             input: InputMsg::Event(event),
@@ -637,7 +637,7 @@ impl CaptureState {
                 KeyState::EMPTY
             },
         };
-        let _ = self.tx.try_send(CaptureMsg {
+        let _ = self.tx.send(CaptureMsg {
             device,
             session: self.target_session,
             input: InputMsg::Reconcile(state),
@@ -941,7 +941,7 @@ impl CaptureState {
         }
         let old = self.target;
         if let Some(old) = old {
-            let _ = self.tx.try_send(CaptureMsg {
+            let _ = self.tx.send(CaptureMsg {
                 device: old,
                 session: self.target_session,
                 input: InputMsg::Reconcile(ReconcileState {
@@ -977,7 +977,7 @@ impl CaptureState {
     fn deactivate_to_host(&mut self, warp_back: bool, world: Option<WorldPoint>) {
         let old = self.target.take();
         if let Some(device) = old {
-            let _ = self.tx.try_send(CaptureMsg {
+            let _ = self.tx.send(CaptureMsg {
                 device,
                 session: self.target_session,
                 input: InputMsg::Reconcile(ReconcileState {
@@ -1095,7 +1095,7 @@ unsafe extern "C" fn event_tap_callback(
 
 pub fn start_capture(
     shared: Arc<CaptureShared>,
-    tx: Sender<CaptureMsg>,
+    tx: CaptureSender,
 ) -> Result<CaptureHandle, String> {
     unsafe {
         if AXIsProcessTrusted() == 0 {
@@ -1128,7 +1128,7 @@ pub fn start_capture(
 
 fn run_capture_thread(
     shared: Arc<CaptureShared>,
-    tx: Sender<CaptureMsg>,
+    tx: CaptureSender,
     bounds: CGRect,
     ready_tx: mpsc::Sender<Result<(), String>>,
 ) {
@@ -1976,7 +1976,7 @@ fn test_capture(bounds: CGRect) -> Result<(), String> {
         }],
     );
     let shared = CaptureShared::new(status, LayoutStore::new(world));
-    let (tx, rx) = crossbeam_channel::unbounded::<CaptureMsg>();
+    let (tx, mut rx) = super::capture_channel();
     let handle = start_capture(Arc::clone(&shared), tx)?;
     let saved = cursor_location();
 
@@ -2003,22 +2003,22 @@ fn test_capture(bounds: CGRect) -> Result<(), String> {
         CFRelease(event as *const c_void);
     }
 
-    let result = (|| {
-        let deadline = Instant::now() + Duration::from_secs(1);
+    let result = crate::net::io_runtime::run(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
         loop {
-            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                Ok(CaptureMsg {
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(Some(CaptureMsg {
                     device: target,
                     input: InputMsg::Pointer(_),
                     ..
-                }) if target == device => return Ok(()),
-                Ok(_) => continue,
-                Err(_) => {
+                })) if target == device => return Ok(()),
+                Ok(Some(_)) => continue,
+                _ => {
                     return Err("no input was captured after a synthetic edge crossing".to_string())
                 }
             }
         }
-    })();
+    });
 
     handle.stop_and_join();
     unsafe {

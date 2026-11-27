@@ -1,8 +1,8 @@
 use super::{
     keymap::{hid_to_scan, is_caps, is_modifier, scan_to_hid, KeyState, CAPS_LOCK, KEY_DEFS},
-    plan_injection_batch, CaptureHandle, CaptureMsg, CaptureShared, InjectCursor, InjectStep,
-    InputEvent, InputMsg, KeyAction, KeyOwnership, KeyRepeater, PointerPosition, ReconcileState,
-    BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_X1, BUTTON_X2,
+    plan_injection_batch, CaptureHandle, CaptureMsg, CaptureSender, CaptureShared, InjectCursor,
+    InjectStep, InputEvent, InputMsg, KeyAction, KeyOwnership, KeyRepeater, PointerPosition,
+    ReconcileState, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_X1, BUTTON_X2,
 };
 use crate::error;
 use crate::layout::{
@@ -10,7 +10,7 @@ use crate::layout::{
     NormPoint, StepResult, WorldLayout, WorldPoint, REENTRY_COOLDOWN_MS,
 };
 use crate::status::{ScreenInfo, Status};
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::Receiver;
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed, MaybeUninit};
@@ -91,7 +91,7 @@ enum HookAction {
 
 struct CaptureState {
     shared: Arc<CaptureShared>,
-    tx: Sender<CaptureMsg>,
+    tx: CaptureSender,
     vx: i32,
     vy: i32,
     vw: i32,
@@ -162,7 +162,7 @@ impl CaptureState {
         else {
             return;
         };
-        let _ = self.tx.try_send(CaptureMsg {
+        let _ = self.tx.send(CaptureMsg {
             device,
             session: self.target_session,
             input: InputMsg::Pointer(PointerPosition {
@@ -176,7 +176,7 @@ impl CaptureState {
         let Some(device) = self.target else {
             return;
         };
-        let _ = self.tx.try_send(CaptureMsg {
+        let _ = self.tx.send(CaptureMsg {
             device,
             session: self.target_session,
             input: InputMsg::Event(event),
@@ -197,7 +197,7 @@ impl CaptureState {
                 KeyState::EMPTY
             },
         };
-        let _ = self.tx.try_send(CaptureMsg {
+        let _ = self.tx.send(CaptureMsg {
             device,
             session: self.target_session,
             input: InputMsg::Reconcile(state),
@@ -512,7 +512,7 @@ impl CaptureState {
         }
         let old = self.target;
         if let Some(old) = old {
-            let _ = self.tx.try_send(CaptureMsg {
+            let _ = self.tx.send(CaptureMsg {
                 device: old,
                 session: self.target_session,
                 input: InputMsg::Reconcile(ReconcileState {
@@ -547,7 +547,7 @@ impl CaptureState {
     fn deactivate_to_host(&mut self, warp_cursor: bool, world: Option<WorldPoint>) {
         let old = self.target.take();
         if let Some(device) = old {
-            let _ = self.tx.try_send(CaptureMsg {
+            let _ = self.tx.send(CaptureMsg {
                 device,
                 session: self.target_session,
                 input: InputMsg::Reconcile(ReconcileState {
@@ -751,7 +751,7 @@ pub fn open_permissions() -> Result<(), String> {
 
 pub fn start_capture(
     shared: Arc<CaptureShared>,
-    tx: Sender<CaptureMsg>,
+    tx: CaptureSender,
 ) -> Result<CaptureHandle, String> {
     let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
     let thread_shared = Arc::clone(&shared);
@@ -777,7 +777,7 @@ pub fn start_capture(
 
 fn run_capture_thread(
     shared: Arc<CaptureShared>,
-    tx: Sender<CaptureMsg>,
+    tx: CaptureSender,
     ready_tx: mpsc::Sender<Result<(), String>>,
 ) {
     crate::sched::boost_current_thread();
