@@ -37,6 +37,7 @@ pub struct PeerStatus {
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeStatus {
+    pub controller_error: Option<String>,
     pub running: bool,
     pub connected: bool,
     pub remote_active: bool,

@@ -135,10 +135,10 @@
                 </div>
 
                 <div class="setting-row passcode-row">
-                  <label for="passcode" data-i18n="connection.passcode">Pairing code</label>
+                  <label for="pairingCodeFirst" data-i18n="connection.passcode">Pairing code</label>
                   <div class="input-with-actions">
                     <div id="pairingCells" class="code-cells" role="group" data-i18n-aria-label="connection.passcode">
-                      <input class="code-cell" type="text" maxlength="4" inputmode="text" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-label="1" />
+                      <input id="pairingCodeFirst" class="code-cell" type="text" maxlength="4" inputmode="text" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-label="1" />
                       <input class="code-cell" type="text" maxlength="4" inputmode="text" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-label="2" />
                       <input class="code-cell" type="text" maxlength="4" inputmode="text" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-label="3" />
                       <input class="code-cell" type="text" maxlength="4" inputmode="text" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-label="4" />
@@ -146,6 +146,9 @@
                     </div>
                     <button id="copyPasscode" type="button" class="icon-button" data-i18n-title="common.copyPasscode" data-i18n-aria-label="common.copyPasscode" title="Copy pairing code" aria-label="Copy pairing code">
                       <svg viewBox="0 0 20 20" fill="none"><rect x="7" y="7" width="9" height="9" rx="1.7" stroke="currentColor" stroke-width="1.35"/><path d="M13 7V5.4A1.4 1.4 0 0011.6 4H5.4A1.4 1.4 0 004 5.4v6.2A1.4 1.4 0 005.4 13H7" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/></svg>
+                    </button>
+                    <button id="controllerHistoryButton" type="button" class="icon-button" hidden aria-haspopup="listbox" aria-expanded="false" aria-controls="controllerHistoryList" data-i18n-title="connection.chooseController" data-i18n-aria-label="connection.chooseController" title="Choose controller" aria-label="Choose controller">
+                      <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M7 5h9M7 10h9M7 15h9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><circle cx="3.5" cy="5" r=".9" fill="currentColor"/><circle cx="3.5" cy="10" r=".9" fill="currentColor"/><circle cx="3.5" cy="15" r=".9" fill="currentColor"/></svg>
                     </button>
                   </div>
                 </div>
@@ -384,8 +387,13 @@
   </div>
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <div id="controllerHistoryMenu" class="controller-history-menu" hidden>
+    <div class="controller-history-heading"><span data-i18n="connection.controllers">Controllers</span><span id="controllerHistoryCount"></span></div>
+    <div id="controllerHistoryList" role="listbox" data-i18n-aria-label="connection.chooseController" aria-label="Choose controller"></div>
+  </div>
   <script src="i18n.js"></script>
   <script src="select.js"></script>
+  <script src="controller-history.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

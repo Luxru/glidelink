@@ -13,6 +13,7 @@ use crate::invite::{self, Invite, PORT_RANGE_END, PORT_RANGE_START};
 use crate::layout::{
     default_placement, device_id_to_hex, DeviceId, DevicePlacement, LayoutStore, WorldLayout,
 };
+use crate::profiles::ControllerStore;
 use crate::status::{PeerStatus, ScreenInfo, Status};
 use crossbeam_channel::Receiver;
 use metrics::RttEstimator;
@@ -46,8 +47,14 @@ const SLOW_INPUT_INTERVAL: Duration = Duration::from_millis(8);
 const MAX_PEERS: usize = 8;
 const MAX_PENDING: usize = 8;
 const POLL_BUDGET: usize = 64;
-const PAKE_ID_CONTROLLER: &[u8] = b"rx-switch v2 controller";
-const PAKE_ID_AGENT: &[u8] = b"rx-switch v2 agent";
+const PAKE_ID_CONTROLLER: &[u8] = b"rx-switch v3 controller";
+const PAKE_ID_AGENT: &[u8] = b"rx-switch v3 agent";
+
+#[derive(Clone, Default)]
+pub struct AgentServices {
+    pub clipboard: Option<clipboard::Context>,
+    pub controllers: Option<ControllerStore>,
+}
 
 type NetResult<T> = Result<T, String>;
 
@@ -426,7 +433,13 @@ struct PendingConnection {
 }
 
 impl PendingConnection {
-    fn poll(&mut self, code: &str, local_device: DeviceId, screen: ScreenInfo) -> NetResult<bool> {
+    fn poll(
+        &mut self,
+        code: &str,
+        local_device: DeviceId,
+        screen: ScreenInfo,
+        hostname: &str,
+    ) -> NetResult<bool> {
         if self.created.elapsed() >= HANDSHAKE_TIMEOUT {
             return Err("handshake timed out".into());
         }
@@ -440,7 +453,10 @@ impl PendingConnection {
                 return Err("invalid confirmation".into());
             }
             self.wire
-                .queue(session.encrypt_packet(TYPE_CONFIRM_ACK, CONFIRM_PAYLOAD))
+                .queue(session.encrypt_packet(
+                    TYPE_CONFIRM_ACK,
+                    &protocol::encode_confirm_ack(hostname).map_err(|e| e.to_string())?,
+                ))
                 .map_err(|e| e.to_string())?;
             return Ok(true);
         }
@@ -483,6 +499,7 @@ struct Hub {
     pairing_code: String,
     local_screen: ScreenInfo,
     local_device: DeviceId,
+    local_hostname: String,
     adapt_modifiers: bool,
     config: ConfigHandle,
     layout: LayoutStore,
@@ -712,7 +729,12 @@ impl Hub {
     fn poll(&mut self) {
         self.accept_connections();
         for mut pending in std::mem::take(&mut self.pending) {
-            match pending.poll(&self.pairing_code, self.local_device, self.local_screen) {
+            match pending.poll(
+                &self.pairing_code,
+                self.local_device,
+                self.local_screen,
+                &self.local_hostname,
+            ) {
                 Ok(true) => {
                     if let Err(e) = self.promote(pending) {
                         log::debug!("TCP promotion failed: {e}");
@@ -773,6 +795,7 @@ pub fn start_controller(
     let local_screen = local_screen_or_zero();
     let local_device = config.device_id_bytes()?;
     status.update(|s| {
+        s.controller_error = None;
         s.running = true;
         s.connected = false;
         s.remote_active = false;
@@ -796,6 +819,7 @@ pub fn start_controller(
         pairing_code,
         local_screen,
         local_device,
+        local_hostname: crate::profiles::local_hostname(),
         adapt_modifiers: config.adapt_modifiers,
         config: config_handle,
         layout,
@@ -872,7 +896,7 @@ fn connect_agent(
     stop: &AtomicBool,
     status: &Status,
     deadline: Instant,
-) -> NetResult<(Link, Handshake)> {
+) -> NetResult<(Link, Handshake, String)> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() || stop.load(Ordering::Acquire) {
         return Err(error::code("NET_TIMEOUT"));
@@ -910,10 +934,11 @@ fn connect_agent(
         .map_err(|e| e.to_string())?;
     let ack = wait_packet(&mut wire, stop, deadline)?;
     let (kind, payload) = session.decrypt_packet(&ack).map_err(|e| e.to_string())?;
-    if kind != TYPE_CONFIRM_ACK || payload != CONFIRM_PAYLOAD {
+    if kind != TYPE_CONFIRM_ACK {
         return Err(error::code("E_PAKE"));
     }
-    Ok((Link::new(wire, session), accept))
+    let hostname = protocol::decode_confirm_ack(&payload).map_err(|_| error::code("E_PAKE"))?;
+    Ok((Link::new(wire, session), accept, hostname))
 }
 
 pub fn start_agent(
@@ -922,7 +947,7 @@ pub fn start_agent(
     inject_tx: crossbeam_channel::Sender<InputMsg>,
     stop: Arc<AtomicBool>,
     status: Status,
-    clipboard: Option<clipboard::Context>,
+    services: AgentServices,
 ) -> NetResult<JoinHandle<()>> {
     start_agent_with_policy(
         config,
@@ -930,7 +955,7 @@ pub fn start_agent(
         inject_tx,
         stop,
         status,
-        clipboard,
+        services,
         AgentRetryPolicy::default(),
     )
 }
@@ -941,7 +966,7 @@ fn start_agent_with_policy(
     inject_tx: crossbeam_channel::Sender<InputMsg>,
     stop: Arc<AtomicBool>,
     status: Status,
-    clipboard: Option<clipboard::Context>,
+    services: AgentServices,
     retry: AgentRetryPolicy,
 ) -> NetResult<JoinHandle<()>> {
     let invite = Invite::decode(pairing_code).map_err(|_| error::code("E_PAIRING_CODE"))?;
@@ -950,6 +975,7 @@ fn start_agent_with_policy(
     let local_screen = local_screen_or_zero();
     let local_device = config.device_id_bytes()?;
     status.update(|s| {
+        s.controller_error = None;
         s.running = true;
         s.connected = false;
         s.remote_active = false;
@@ -985,7 +1011,13 @@ fn start_agent_with_policy(
                     &status,
                     deadline,
                 )
-                .and_then(|(link, accept)| {
+                .and_then(|(link, accept, hostname)| {
+                    if let Some(store) = &services.controllers {
+                        if let Err(e) = store.remember(accept.device_id, &hostname, &code) {
+                            log::warn!("could not save controller: {e}");
+                            status.update(|s| s.controller_error = Some(e));
+                        }
+                    }
                     let result = run_agent(
                         link,
                         accept,
@@ -993,7 +1025,7 @@ fn start_agent_with_policy(
                         &inject_tx,
                         &stop,
                         &status,
-                        clipboard.clone(),
+                        services.clipboard.clone(),
                     );
                     // A working authenticated link gets a longer recovery
                     // window after it disconnects. Failed attempts never extend
@@ -1186,6 +1218,14 @@ mod tests {
     }
 
     fn test_agent(code: &str, retry: AgentRetryPolicy) -> (Worker, Receiver<InputMsg>) {
+        test_agent_with_services(code, retry, AgentServices::default())
+    }
+
+    fn test_agent_with_services(
+        code: &str,
+        retry: AgentRetryPolicy,
+        services: AgentServices,
+    ) -> (Worker, Receiver<InputMsg>) {
         let config = AppConfig {
             role: Role::Agent,
             device_id: device_id_to_hex(&device(0x71)),
@@ -1194,9 +1234,16 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let status = Status::new(Some(ScreenInfo::new(1920, 1080)));
         let (tx, rx) = unbounded();
-        let join =
-            start_agent_with_policy(&config, code, tx, stop.clone(), status.clone(), None, retry)
-                .unwrap();
+        let join = start_agent_with_policy(
+            &config,
+            code,
+            tx,
+            stop.clone(),
+            status.clone(),
+            services,
+            retry,
+        )
+        .unwrap();
         (
             Worker {
                 stop,
@@ -1281,6 +1328,14 @@ mod tests {
         }
 
         fn agent(&self, byte: u8) -> (Worker, Receiver<InputMsg>) {
+            self.agent_with_history(byte, None)
+        }
+
+        fn agent_with_history(
+            &self,
+            byte: u8,
+            controllers: Option<ControllerStore>,
+        ) -> (Worker, Receiver<InputMsg>) {
             let config = AppConfig {
                 role: Role::Agent,
                 device_id: device_id_to_hex(&device(byte)),
@@ -1289,8 +1344,18 @@ mod tests {
             let stop = Arc::new(AtomicBool::new(false));
             let status = Status::new(None);
             let (tx, rx) = unbounded();
-            let join =
-                start_agent(&config, &self.code, tx, stop.clone(), status.clone(), None).unwrap();
+            let join = start_agent(
+                &config,
+                &self.code,
+                tx,
+                stop.clone(),
+                status.clone(),
+                AgentServices {
+                    clipboard: None,
+                    controllers,
+                },
+            )
+            .unwrap();
             assert!(
                 wait_until(|| status.snapshot().connected
                     && self
@@ -1749,6 +1814,57 @@ mod tests {
         assert!(!agent.status.snapshot().running);
         assert!(agent.status.snapshot().last_error_code.is_none());
         drop(accepted);
+    }
+
+    #[test]
+    fn authenticated_pairing_saves_the_hostname_and_updates_on_reconnect() {
+        let controller = Controller::new();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("controllers.json");
+        let store = ControllerStore::new(path.clone());
+        let (agent, _) = controller.agent_with_history(0x73, Some(store.clone()));
+        let history = store.snapshot().unwrap();
+        assert_eq!(history.controllers.len(), 1);
+        assert_eq!(
+            history.controllers[0].hostname,
+            crate::profiles::local_hostname()
+        );
+        assert_eq!(
+            history.controllers[0].device_id,
+            device_id_to_hex(&device(0x10))
+        );
+        assert_eq!(history.preferred_code(), Some(controller.code.as_str()));
+        drop(agent);
+        let (_agent, _) = controller.agent_with_history(0x73, Some(store));
+        assert_eq!(
+            ControllerStore::new(path)
+                .snapshot()
+                .unwrap()
+                .controllers
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn failed_pairing_does_not_create_controller_history() {
+        let controller = Controller::new();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("controllers.json");
+        let store = ControllerStore::new(path.clone());
+        let mut wrong = Invite::decode(&controller.code).unwrap();
+        wrong.token[0] ^= 0x40;
+        let (agent, _) = test_agent_with_services(
+            &wrong.encode(),
+            quick_retry(),
+            AgentServices {
+                clipboard: None,
+                controllers: Some(store.clone()),
+            },
+        );
+        assert!(wait_until(|| !agent.status.snapshot().running));
+        assert!(store.snapshot().unwrap().controllers.is_empty());
+        assert!(!path.exists());
     }
 
     #[test]

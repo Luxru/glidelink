@@ -2,7 +2,7 @@
 
 [Chinese](ARCHITECTURE.md) | [Features](README.en.md)
 
-Application 0.1.0, protocol v2, unreleased. The controller captures and routes input; agents receive and inject it. Device identity and layout persist, while each connection gets a fresh session.
+Application 0.1.0, protocol v3, unreleased. The controller captures and routes input; agents receive and inject it. Device identity and layout persist, while each connection gets a fresh session.
 
 ## Input
 
@@ -26,6 +26,14 @@ The controller sends heartbeats every 100 ms to the active target and every 500 
 Initial agent connection attempts share a 5-second window. After an authenticated link disconnects, input is released on detection and recovery lasts up to 30 seconds, with a 1-second delay after each failed attempt. TCP connection and handshake waits share the same deadline; failed attempts never extend it. The user can stop from the window at any time. Expiry ends the session, preserves an actionable error, and reaps old workers so a new pairing code can be used.
 
 TCP loss can delay input during retransmission; position merging only reduces application backlog. Listening ports are chosen from 45890–45999. Both endpoints use the same build.
+
+## Local controller history
+
+After successful authentication, the agent stores the controller device ID, OS hostname, pairing code, and connection time in `~/.rx-switch/controllers.json`. Atomic replacement preserves the previous file on write failures; Unix files use mode 0600. Failed pairing creates no record. Pairing the same device again updates its record, with a limit of 32 controllers. Invalid or unsupported files remain untouched and produce an error.
+
+Startup and switching to the agent role restore the selected record, falling back to the existing last-code behavior when history is empty. With multiple records, a custom hostname/IP list replaces the agent's copy button. Selection persists and fills the original editable code cells; no separate input mode is introduced. Controllers retain their copy button. There is no LAN discovery: changed or expired codes require manual entry.
+
+Protocol v3 carries the controller hostname in the encrypted `CONFIRM_ACK`. Identity and hostname are saved only after key confirmation. Both endpoints must use the same protocol version.
 
 ## Clipboard
 

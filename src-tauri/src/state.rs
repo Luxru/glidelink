@@ -15,11 +15,15 @@ pub struct AppState {
     pub config: ConfigHandle,
     pub engine: Engine,
     pub status: Status,
+    pub controllers: crate::profiles::ControllerStore,
 }
 
 impl AppState {
     pub fn new(settings_path: PathBuf, config: AppConfig, status: Status) -> Self {
         Self {
+            controllers: crate::profiles::ControllerStore::new(
+                settings_path.with_file_name("controllers.json"),
+            ),
             config: ConfigHandle::new(settings_path, config),
             engine: Engine::new(status.clone()),
             status,
@@ -113,6 +117,7 @@ impl Engine {
         config: &AppConfig,
         pairing_code: &str,
         config_handle: ConfigHandle,
+        controllers: crate::profiles::ControllerStore,
     ) -> Result<(), String> {
         self.reap_stopped();
         let mut slot = self.inner.lock().map_err(|_| error::code("E_INTERNAL"))?;
@@ -190,7 +195,10 @@ impl Engine {
                     inject_tx,
                     Arc::clone(&stop),
                     status.clone(),
-                    clipboard,
+                    net::AgentServices {
+                        clipboard,
+                        controllers: Some(controllers),
+                    },
                 ) {
                     Ok(handle) => handle,
                     Err(e) => {
@@ -266,6 +274,9 @@ pub struct StateView {
     pub build: &'static str,
     pub permissions: input::InputPermissions,
     pub local_interfaces: Vec<net::NetworkInterface>,
+    pub controllers: Vec<crate::profiles::ControllerProfile>,
+    pub preferred_controller_code: Option<String>,
+    pub controller_error: Option<String>,
 }
 
 impl StateView {
@@ -276,7 +287,22 @@ impl StateView {
         if status.local_screen.is_none() {
             status.local_screen = input::screen_info();
         }
+        let (controllers, preferred_controller_code, controller_error) =
+            match state.controllers.snapshot() {
+                Ok(history) => {
+                    let preferred = history.preferred_code().map(str::to_string);
+                    (
+                        history.controllers,
+                        preferred,
+                        status.controller_error.clone(),
+                    )
+                }
+                Err(error) => (Vec::new(), None, Some(error)),
+            };
         Self {
+            controllers,
+            preferred_controller_code,
+            controller_error,
             config,
             status,
             platform: input::platform_name(),

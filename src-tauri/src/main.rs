@@ -8,6 +8,7 @@ mod invite;
 mod layout;
 mod logging;
 mod net;
+mod profiles;
 mod sched;
 mod state;
 mod status;
@@ -66,7 +67,23 @@ fn start_session(
         }
     );
     let config_handle = state.config.clone();
-    state.engine.start(&config, &pairing_code, config_handle)
+    state.engine.start(
+        &config,
+        &pairing_code,
+        config_handle,
+        state.controllers.clone(),
+    )
+}
+
+#[tauri::command]
+fn select_controller(
+    device_id: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<profiles::ControllerProfile, String> {
+    if state.engine.is_running() {
+        return Err(error::code("E_SESSION_RUNNING"));
+    }
+    state.controllers.select(&device_id)
 }
 
 #[tauri::command]
@@ -276,6 +293,7 @@ fn main() {
             save_settings,
             save_layout,
             preview_pairing_code,
+            select_controller,
             get_logs,
             clear_logs,
             set_tray_language,

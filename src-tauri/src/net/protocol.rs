@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 pub const MAGIC: &[u8; 4] = b"RXSW";
-pub const VERSION: u8 = 2;
+pub const VERSION: u8 = 3;
 
 pub const TYPE_HELLO: u8 = 1;
 pub const TYPE_ACCEPT: u8 = 2;
@@ -35,7 +35,27 @@ pub const HELLO_LEN: usize = HEADER_LEN + 4 + 4 + 8 + 1 + DEVICE_ID_LEN + PAKE_M
 pub const INPUT_LEN: usize = 4;
 pub const EVENT_LEN: usize = 16;
 pub const RECONCILE_LEN: usize = 36;
-pub const CONFIRM_PAYLOAD: &[u8] = b"rx-switch/v2/confirm";
+pub const CONFIRM_PAYLOAD: &[u8] = b"rx-switch/v3/confirm";
+
+pub fn encode_confirm_ack(hostname: &str) -> Result<Vec<u8>, ProtocolError> {
+    if !crate::profiles::valid_hostname(hostname) {
+        return Err(ProtocolError::Malformed);
+    }
+    let mut payload = CONFIRM_PAYLOAD.to_vec();
+    payload.extend_from_slice(hostname.as_bytes());
+    Ok(payload)
+}
+
+pub fn decode_confirm_ack(payload: &[u8]) -> Result<String, ProtocolError> {
+    let name = payload
+        .strip_prefix(CONFIRM_PAYLOAD)
+        .ok_or(ProtocolError::Malformed)?;
+    let name = std::str::from_utf8(name).map_err(|_| ProtocolError::Malformed)?;
+    if !crate::profiles::valid_hostname(name) {
+        return Err(ProtocolError::Malformed);
+    }
+    Ok(name.to_string())
+}
 
 const EVENT_BUTTON: u8 = 1;
 const EVENT_WHEEL: u8 = 2;
@@ -51,8 +71,8 @@ pub const PLATFORM_MACOS: u8 = 1;
 #[allow(dead_code)]
 pub const PLATFORM_WINDOWS: u8 = 2;
 
-const C2A_LABEL: &[u8] = b"rx-switch/v2/controller-to-agent";
-const A2C_LABEL: &[u8] = b"rx-switch/v2/agent-to-controller";
+const C2A_LABEL: &[u8] = b"rx-switch/v3/controller-to-agent";
+const A2C_LABEL: &[u8] = b"rx-switch/v3/agent-to-controller";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Side {
@@ -505,6 +525,19 @@ pub fn decode_u64(payload: &[u8]) -> Result<u64, ProtocolError> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn authenticated_ack_carries_a_bounded_valid_hostname() {
+        let payload = encode_confirm_ack("DESKTOP-TEST.local").unwrap();
+        assert_eq!(decode_confirm_ack(&payload).unwrap(), "DESKTOP-TEST.local");
+        assert!(decode_confirm_ack(CONFIRM_PAYLOAD).is_err());
+        assert!(decode_confirm_ack(b"wrong/hostname").is_err());
+        assert!(encode_confirm_ack("bad\nname").is_err());
+        assert!(encode_confirm_ack(&"x".repeat(254)).is_err());
+        let mut invalid = CONFIRM_PAYLOAD.to_vec();
+        invalid.push(0xff);
+        assert!(decode_confirm_ack(&invalid).is_err());
+    }
+
     fn screen(w: u32, h: u32) -> ScreenInfo {
         ScreenInfo {
             width: w,
@@ -553,7 +586,7 @@ mod tests {
     fn rejects_unsupported_versions_and_foreign_protocol_prefixes() {
         let mut packet = header_prefix(TYPE_HELLO, &[0; SID_LEN], HEADER_LEN);
         assert!(validate_prefix(&packet, None).is_ok());
-        assert_eq!(packet[4], 2);
+        assert_eq!(packet[4], 3);
         packet[4] = VERSION + 1;
         assert!(matches!(
             validate_prefix(&packet, None),

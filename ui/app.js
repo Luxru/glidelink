@@ -37,6 +37,10 @@ const els = {
   permissionCard: document.getElementById("permissionCard"),
   permissionBtn: document.getElementById("permissionBtn"),
   copyPasscode: document.getElementById("copyPasscode"),
+  controllerHistoryButton: document.getElementById("controllerHistoryButton"),
+  controllerHistoryMenu: document.getElementById("controllerHistoryMenu"),
+  controllerHistoryList: document.getElementById("controllerHistoryList"),
+  controllerHistoryCount: document.getElementById("controllerHistoryCount"),
   sessionState: document.getElementById("sessionState"),
   statsRole: document.getElementById("statsRole"),
   statsState: document.getElementById("statsState"),
@@ -90,7 +94,39 @@ const ui = {
   languageSynced: false,
   languageSyncGuard: false,
   settingsSavePromise: null,
+  controllers: [],
+  controllerSelectionPromise: null,
 };
+
+const controllerPicker = new window.ControllerHistoryPicker({
+  button: els.controllerHistoryButton,
+  menu: els.controllerHistoryMenu,
+  list: els.controllerHistoryList,
+  count: els.controllerHistoryCount,
+  onSelect: selectController,
+});
+
+function updateControllerPicker() {
+  els.copyPasscode.hidden = ui.role !== "controller";
+  controllerPicker.update(ui.controllers, getPairingCode(), {
+    visible: ui.role === "agent" && ui.page === "session",
+    disabled: ui.running || ui.loading,
+    language: ui.language,
+  });
+}
+
+async function selectController(profile) {
+  if (ui.running || ui.loading || ui.role !== "agent") return;
+  setPairingCode(profile.pairingCode);
+  ui.lastPairingCode = profile.pairingCode;
+  setError(null);
+  const previous = ui.controllerSelectionPromise || Promise.resolve();
+  const promise = previous.then(() => withTimeout(invoke("select_controller", { deviceId: profile.deviceId })))
+    .catch(error => { if (ui.controllerSelectionPromise === promise) setError(errorToRaw(error)); })
+    .finally(() => { if (ui.controllerSelectionPromise === promise) ui.controllerSelectionPromise = null; });
+  ui.controllerSelectionPromise = promise;
+  await promise;
+}
 
 const WORLD_UNIT = 220;
 const LAYOUT_PADDING = 28;
@@ -129,6 +165,7 @@ function setPairingCode(value) {
   els.codeCells.forEach((cell, index) => {
     cell.value = code.slice(index * 4, index * 4 + 4);
   });
+  updateControllerPicker();
 }
 
 function formatScreen(screen) {
@@ -275,6 +312,7 @@ function updatePageChrome() {
 function setPage(page) {
   if (!PAGES[page]) return;
   window.AppSelect.close();
+  controllerPicker.close();
   ui.page = page;
   for (const section of document.querySelectorAll(".page")) {
     section.hidden = section.dataset.page !== page;
@@ -710,6 +748,7 @@ function updateSettingsControls() {
   els.adaptModifiers.disabled = busy;
   els.interfaceSelect.disabled = busy;
   window.AppSelect.sync(els.interfaceSelect);
+  updateControllerPicker();
 }
 
 function syncLanguage(configLanguage) {
@@ -801,9 +840,10 @@ function applyState(state) {
   const wasRunning = ui.running;
   ui.running = Boolean(incomingStatus?.running);
   ui.lastStatus = incomingStatus || null;
+  ui.controllers = Array.isArray(state.controllers) ? state.controllers : [];
   if (config) {
     ui.savedConfig = config;
-    ui.lastPairingCode = config.lastPairingCode || ui.lastPairingCode || "";
+    ui.lastPairingCode = state.preferredControllerCode || config.lastPairingCode || ui.lastPairingCode || "";
     ui.lastListenCode = config.lastInvite || ui.lastListenCode || "";
     if (!dragState) {
       ui.devices = Array.isArray(config.layout) ? config.layout : [];
@@ -825,7 +865,7 @@ function applyState(state) {
     setPairingCode(
       config.role === "controller"
         ? (incomingStatus?.pairingCode || config.lastInvite || "")
-        : (config.lastPairingCode || ""),
+        : ui.lastPairingCode,
     );
     updateInterfaces(ui.interfaces, ui.configLocalIp);
     if (ui.role === "controller" && !ui.running) refreshControllerCode();
@@ -879,7 +919,7 @@ function applyState(state) {
   const statusError = status.lastErrorCode && !permissionErrorResolved(status.lastErrorCode, permissions)
     ? `${status.lastErrorCode}${status.lastErrorDetail ? `|${status.lastErrorDetail}` : ""}`
     : null;
-  const errorRaw = ui.startError || statusError || (permissionBlocked && ui.running ? "errors.PERMISSIONS_BLOCKED" : null);
+  const errorRaw = ui.startError || statusError || state.controllerError || (permissionBlocked && ui.running ? "errors.PERMISSIONS_BLOCKED" : null);
 
   els.localScreenText.textContent = formatScreen(localScreen);
   els.latencyValue.textContent = latency == null ? "—" : `${latency.toFixed(1)} ms`;
@@ -931,6 +971,7 @@ function applyState(state) {
   }
 
   window.AppSelect.sync();
+  updateControllerPicker();
   updateStats(status);
   const clipboardState = !ui.clipboardSync ? "off" : (status.clipboardState || "idle");
   const clipboardProgress = status.clipboardTotal > 0
@@ -1001,6 +1042,7 @@ async function startSession(event) {
   setLoading(true);
   try {
     if (ui.settingsSavePromise) await ui.settingsSavePromise;
+    if (ui.controllerSelectionPromise) await ui.controllerSelectionPromise;
     await withTimeout(invoke("start_session", {
       config: {
         role: ui.role,
@@ -1022,6 +1064,7 @@ async function startSession(event) {
 }
 
 async function copyPasscode() {
+  if (ui.role !== "controller") return;
   const code = getPairingCode();
   if (!code) {
     showToast(t("toast.passcodeEmpty"));
@@ -1115,6 +1158,7 @@ function initEvents() {
       if (ui.role === "controller") return;
       const normalized = normalizeCodePart(cell.value, 4);
       if (cell.value !== normalized) cell.value = normalized;
+      updateControllerPicker();
       if (normalized.length === 4 && index < els.codeCells.length - 1) {
         els.codeCells[index + 1].focus();
       }
