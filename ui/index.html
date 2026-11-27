@@ -228,6 +228,21 @@
             </div>
           </div>
 
+          <div class="group">
+            <div class="group-header"><h2 data-i18n="settings.clipboardGroup">Clipboard</h2></div>
+            <div class="group-card">
+              <div class="setting-row">
+                <label for="clipboardSync" data-i18n="settings.clipboardSync">Automatic clipboard sync</label>
+                <input id="clipboardSync" class="toggle-input" type="checkbox" checked />
+              </div>
+              <div class="separator"></div>
+              <div class="setting-row clipboard-details">
+                <span data-i18n="settings.clipboardHint">Text, images, files &amp; folders · up to 1 GB</span>
+                <span id="clipboardStatus" class="value" role="status" aria-live="polite"></span>
+              </div>
+            </div>
+          </div>
+
           <div class="group" id="networkGroup">
             <div class="group-header"><h2 data-i18n="settings.networkGroup">Network</h2></div>
             <div class="group-card">

@@ -2,7 +2,7 @@
 
 [Chinese](ARCHITECTURE.md) | [Features](README.en.md)
 
-Application 0.1.0, protocol v1, unreleased. The controller captures and routes input; agents receive and inject it. Device identity and layout persist, while each connection gets a fresh session.
+Application 0.1.0, protocol v2, unreleased. The controller captures and routes input; agents receive and inject it. Device identity and layout persist, while each connection gets a fresh session.
 
 ## Input
 
@@ -17,7 +17,7 @@ Application 0.1.0, protocol v1, unreleased. The controller captures and routes i
 
 ## Transport
 
-Each agent uses one TCP connection with `TCP_NODELAY`. SPAKE2 derives keys, ChaCha20-Poly1305 encrypts messages, and contiguous sequence numbers verify order.
+Each agent uses one input TCP connection with `TCP_NODELAY`. SPAKE2 derives keys, ChaCha20-Poly1305 encrypts messages, and contiguous sequence numbers verify order.
 
 Frames contain a big-endian `u16` length followed by a protocol packet, limited to 1024 bytes. The handshake is `HELLO → ACCEPT → CONFIRM → CONFIRM_ACK`; input is processed only after authentication.
 
@@ -27,8 +27,18 @@ Initial agent connection attempts share a 5-second window. After an authenticate
 
 TCP loss can delay input during retransmission; position merging only reduces application backlog. Listening ports are chosen from 45890–45999. Both endpoints use the same build.
 
+## Clipboard
+
+- Enabled by default, with a persistent live toggle at either end. Sync is bidirectional between the controller and the active agent. Entering an agent starts with the controller's current clipboard; inactive agents do not exchange clipboard data.
+- Supports plain text, RGBA images, multiple files, and folders. File batches are limited to 1 GB (1,000,000,000 bytes), 10,000 entries, 64 path components, and a 1 MiB manifest. Text is limited to 16 MiB and decoded images to 128 MiB. Symlinks, special files, and names outside the shared Windows/macOS filename subset reject the entire batch.
+- The authenticated input stream carries fresh random keys, a session ID, and an ephemeral TCP port. A separate connection proves possession of those keys and uses ChaCha20-Poly1305 with contiguous sequence numbers. Every replacement connection gets new keys. Frames are limited to 60 KiB and body chunks to 16 KiB.
+- Native clipboard revision counters drive observation; remote writes update the baseline to prevent echoes. Each activation has a fresh token. Switching or disabling discards partial transfers; logical versions resolve concurrent copies, and a newer local copy prevents an older incoming transfer from publishing.
+- Files stream into a private temporary directory. Only a complete validated batch publishes local file paths for pasting into Finder / Explorer. Failed, oversized, or cancelled batches remove their partial cache. The last published cache survives until the next successful sync or application exit; exiting before pasting can invalidate those file paths.
+- Background workers handle OS clipboard access, disk I/O, and transfer independently of input queues. Session shutdown cancels and joins workers. Settings displays waiting, progress, completion, or errors.
+
 ## Code
 
+- `clipboard/`: native clipboard, file manifests, temporary cache, and separate encrypted transfers.
 - `input/`: platform capture, shared input messages, and injection.
 - `net/`: sessions, handshake, TCP framing, encryption, and heartbeat.
 - `layout.rs`: world coordinates, routing, and layout.

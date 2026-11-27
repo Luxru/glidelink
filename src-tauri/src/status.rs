@@ -59,6 +59,10 @@ pub struct RuntimeStatus {
     pub pairing_code: Option<String>,
     pub devices: Vec<PeerStatus>,
     pub target_device: Option<String>,
+    pub clipboard_state: Option<String>,
+    pub clipboard_bytes: u64,
+    pub clipboard_total: u64,
+    pub clipboard_error: Option<String>,
 }
 
 #[derive(Default)]

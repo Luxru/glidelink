@@ -24,10 +24,20 @@ pub struct FramedStream {
     body_read: usize,
     writes: VecDeque<PendingWrite>,
     status: Status,
+    max_frame: usize,
+    max_queue_age: Duration,
 }
 
 impl FramedStream {
     pub fn new(socket: TcpStream, status: Status) -> io::Result<Self> {
+        Self::with_max_frame(socket, status, MAX_FRAME)
+    }
+
+    pub(crate) fn with_max_frame(
+        socket: TcpStream,
+        status: Status,
+        max_frame: usize,
+    ) -> io::Result<Self> {
         socket.set_nodelay(true)?;
         socket.set_nonblocking(true)?;
         Ok(Self {
@@ -38,11 +48,17 @@ impl FramedStream {
             body_read: 0,
             writes: VecDeque::new(),
             status,
+            max_frame,
+            max_queue_age: if max_frame > MAX_FRAME {
+                Duration::from_secs(30)
+            } else {
+                MAX_QUEUE_AGE
+            },
         })
     }
 
     pub fn queue(&mut self, packet: Vec<u8>) -> io::Result<()> {
-        if !(HEADER_LEN..=MAX_FRAME).contains(&packet.len()) {
+        if !(HEADER_LEN..=self.max_frame).contains(&packet.len()) {
             return Err(io::Error::new(
                 ErrorKind::InvalidData,
                 "invalid frame length",
@@ -69,6 +85,10 @@ impl FramedStream {
         self.writes.len()
     }
 
+    pub(crate) fn local_ip(&self) -> io::Result<std::net::IpAddr> {
+        self.socket.local_addr().map(|address| address.ip())
+    }
+
     pub fn queue_age(&self) -> Duration {
         self.writes
             .front()
@@ -77,7 +97,7 @@ impl FramedStream {
     }
 
     pub fn flush(&mut self) -> io::Result<()> {
-        if self.queue_age() >= MAX_QUEUE_AGE {
+        if self.queue_age() >= self.max_queue_age {
             return Err(io::Error::new(
                 ErrorKind::TimedOut,
                 "input send queue stalled",
@@ -116,7 +136,7 @@ impl FramedStream {
                     self.header_read += n;
                     if self.header_read == 2 {
                         let len = u16::from_be_bytes(self.header) as usize;
-                        if !(HEADER_LEN..=MAX_FRAME).contains(&len) {
+                        if !(HEADER_LEN..=self.max_frame).contains(&len) {
                             return Err(io::Error::new(
                                 ErrorKind::InvalidData,
                                 "invalid frame length",

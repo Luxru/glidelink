@@ -11,3 +11,4 @@ One keyboard and mouse for multiple Windows and macOS computers.
 - Automatic ⌘ / Ctrl mapping and a shortcut to return to the local computer.
 - Automatic reconnection with manual stop.
 - System tray, Chinese and English, live link and traffic statistics.
+- Automatically sync text, images, files, and folders with the active device; up to 1 GB of files per batch.

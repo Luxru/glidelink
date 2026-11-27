@@ -34,6 +34,8 @@ pub struct AppConfig {
     /// operating system. Off by default (strict physical keys).
     #[serde(default)]
     pub adapt_modifiers: bool,
+    #[serde(default = "default_clipboard_sync")]
+    pub clipboard_sync: bool,
     /// UI language chosen in Settings. Empty means no explicit choice, so the
     /// UI follows the system locale on the next launch.
     #[serde(default)]
@@ -64,12 +66,17 @@ pub struct AppConfig {
 pub struct SettingsPatch {
     pub language: Option<String>,
     pub adapt_modifiers: Option<bool>,
+    pub clipboard_sync: Option<bool>,
     pub local_ip: Option<String>,
     pub log_level: Option<String>,
 }
 
 pub fn default_log_level() -> String {
     "info".to_string()
+}
+
+fn default_clipboard_sync() -> bool {
+    true
 }
 
 fn normalize_log_level(value: &str) -> String {
@@ -92,6 +99,7 @@ impl Default for AppConfig {
             role: Role::Controller,
             local_ip: String::new(),
             adapt_modifiers: false,
+            clipboard_sync: true,
             language: String::new(),
             log_level: default_log_level(),
             device_id: String::new(),
@@ -148,6 +156,9 @@ impl AppConfig {
         }
         if let Some(adapt_modifiers) = patch.adapt_modifiers {
             self.adapt_modifiers = adapt_modifiers;
+        }
+        if let Some(enabled) = patch.clipboard_sync {
+            self.clipboard_sync = enabled;
         }
         if let Some(log_level) = &patch.log_level {
             self.log_level = normalize_log_level(log_level);
@@ -306,6 +317,7 @@ mod tests {
         assert!(cfg.layout.is_empty());
         assert!(cfg.device_id.is_empty());
         assert!(!cfg.adapt_modifiers);
+        assert!(cfg.clipboard_sync);
         assert!(cfg.language.is_empty());
     }
 
@@ -343,6 +355,26 @@ mod tests {
             })
             .unwrap();
         assert!(config.language.is_empty());
+    }
+
+    #[test]
+    fn clipboard_toggle_persists_and_other_patches_preserve_it() {
+        let mut config = AppConfig::default();
+        config
+            .apply_patch(&SettingsPatch {
+                clipboard_sync: Some(false),
+                ..SettingsPatch::default()
+            })
+            .unwrap();
+        config
+            .apply_patch(&SettingsPatch {
+                language: Some("zh".into()),
+                ..SettingsPatch::default()
+            })
+            .unwrap();
+        let restored: AppConfig =
+            serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert!(!restored.clipboard_sync);
     }
 
     #[test]

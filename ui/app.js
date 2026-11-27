@@ -13,6 +13,8 @@ const els = {
   keyboardGroup: document.getElementById("keyboardGroup"),
   networkGroup: document.getElementById("networkGroup"),
   adaptModifiers: document.getElementById("adaptModifiers"),
+  clipboardSync: document.getElementById("clipboardSync"),
+  clipboardStatus: document.getElementById("clipboardStatus"),
   interfaceSelect: document.getElementById("interfaceSelect"),
   selectedIp: document.getElementById("selectedIp"),
   openNetworkSettings: document.getElementById("openNetworkSettings"),
@@ -83,6 +85,7 @@ const ui = {
   targetDevice: null,
   language: i18n.getLocale(),
   adaptModifiers: false,
+  clipboardSync: true,
   savedConfig: null,
   languageSynced: false,
   languageSyncGuard: false,
@@ -738,6 +741,8 @@ function revertSettingsFromSaved() {
   const config = ui.savedConfig;
   if (!config) return;
   els.adaptModifiers.checked = Boolean(config.adaptModifiers);
+  ui.clipboardSync = config.clipboardSync !== false;
+  els.clipboardSync.checked = ui.clipboardSync;
   ui.adaptModifiers = Boolean(config.adaptModifiers);
   if (config.logLevel) els.logLevel.value = config.logLevel;
   ui.configLocalIp = config.localIp || "";
@@ -758,6 +763,8 @@ async function saveSettings(patch) {
       ui.savedConfig = config;
       ui.adaptModifiers = Boolean(config.adaptModifiers);
       els.adaptModifiers.checked = ui.adaptModifiers;
+      ui.clipboardSync = config.clipboardSync !== false;
+      els.clipboardSync.checked = ui.clipboardSync;
       if (config.logLevel) els.logLevel.value = config.logLevel;
       ui.configLocalIp = config.localIp || "";
       if (config.language) {
@@ -811,6 +818,8 @@ function applyState(state) {
     ui.interfaces = Array.isArray(state.localInterfaces) ? state.localInterfaces : [];
     ui.adaptModifiers = Boolean(config.adaptModifiers);
     els.adaptModifiers.checked = ui.adaptModifiers;
+    ui.clipboardSync = config.clipboardSync !== false;
+    els.clipboardSync.checked = ui.clipboardSync;
     if (config.logLevel) els.logLevel.value = config.logLevel;
     setRole(config.role, false);
     setPairingCode(
@@ -923,6 +932,21 @@ function applyState(state) {
 
   window.AppSelect.sync();
   updateStats(status);
+  const clipboardState = !ui.clipboardSync ? "off" : (status.clipboardState || "idle");
+  const clipboardProgress = status.clipboardTotal > 0
+    ? ` ${Math.min(100, Math.floor(status.clipboardBytes * 100 / status.clipboardTotal))}%` : "";
+  els.clipboardStatus.textContent = t(`clipboard.${clipboardState}`)
+    + (["sending", "receiving"].includes(clipboardState) ? clipboardProgress : "");
+  els.clipboardStatus.title = status.clipboardError || "";
+  if (clipboardState === "error") {
+    const detail = String(status.clipboardError || "");
+    const errorKey = detail.includes("exceeds 1 GB") ? "tooLarge"
+      : detail.includes("16 MiB") ? "textTooLarge"
+      : detail.includes("128 MiB") ? "imageTooLarge"
+      : /name|path|symbolic|special file/.test(detail) ? "unsupportedFiles"
+      : /too many|file count|manifest is too large/.test(detail) ? "tooManyFiles" : "retry";
+    els.clipboardStatus.textContent += ` · ${t(`clipboard.${errorKey}`)}`;
+  }
 }
 
 async function refreshLogs() {
@@ -982,6 +1006,7 @@ async function startSession(event) {
         role: ui.role,
         localIp: ui.role === "controller" ? ui.selectedIp : "",
         adaptModifiers: ui.role === "controller" && ui.adaptModifiers,
+        clipboardSync: ui.clipboardSync,
         language: ui.language || "",
       },
       pairingCode,
@@ -1137,6 +1162,11 @@ function initEvents() {
     if (ui.running) return;
     ui.adaptModifiers = els.adaptModifiers.checked;
     saveSettings({ adaptModifiers: ui.adaptModifiers });
+  });
+
+  els.clipboardSync.addEventListener("change", () => {
+    ui.clipboardSync = els.clipboardSync.checked;
+    saveSettings({ clipboardSync: ui.clipboardSync });
   });
 
   els.openNetworkSettings.addEventListener("click", () => setPage("settings"));

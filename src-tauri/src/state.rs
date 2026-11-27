@@ -37,6 +37,7 @@ impl AppState {
 pub struct Engine {
     inner: Mutex<Option<Running>>,
     status: Status,
+    clipboard_cache: crate::clipboard::Cache,
 }
 
 struct Running {
@@ -44,6 +45,7 @@ struct Running {
     capture: Option<CaptureHandle>,
     threads: Vec<JoinHandle<()>>,
     layout: Option<LayoutStore>,
+    clipboard_workers: crate::clipboard::RetiredWorkers,
 }
 
 impl Running {
@@ -59,6 +61,16 @@ impl Running {
                 log::error!("worker thread panicked");
             }
         }
+        for handle in self
+            .clipboard_workers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+        {
+            if handle.join().is_err() {
+                log::error!("clipboard worker panicked");
+            }
+        }
     }
 }
 
@@ -67,6 +79,7 @@ impl Engine {
         Self {
             inner: Mutex::new(None),
             status,
+            clipboard_cache: Default::default(),
         }
     }
 
@@ -110,6 +123,14 @@ impl Engine {
         self.status.reset_traffic();
         let stop = Arc::new(AtomicBool::new(false));
         let status = self.status.clone();
+        let clipboard_workers = crate::clipboard::RetiredWorkers::default();
+        let clipboard = Some(crate::clipboard::Context {
+            config: config_handle.clone(),
+            status: status.clone(),
+            cache: self.clipboard_cache.clone(),
+            retired: clipboard_workers.clone(),
+            access: Default::default(),
+        });
 
         match config.role {
             Role::Controller => {
@@ -128,6 +149,7 @@ impl Engine {
                     rx,
                     Arc::clone(&stop),
                     status.clone(),
+                    clipboard,
                 ) {
                     Ok(handle) => handle,
                     Err(e) => {
@@ -149,6 +171,7 @@ impl Engine {
                     capture: Some(capture),
                     threads: vec![net_handle],
                     layout: Some(layout),
+                    clipboard_workers,
                 });
             }
             Role::Agent => {
@@ -167,6 +190,7 @@ impl Engine {
                     inject_tx,
                     Arc::clone(&stop),
                     status.clone(),
+                    clipboard,
                 ) {
                     Ok(handle) => handle,
                     Err(e) => {
@@ -181,6 +205,7 @@ impl Engine {
                     capture: None,
                     threads: vec![net_handle, injector],
                     layout: None,
+                    clipboard_workers,
                 });
             }
         }
@@ -285,6 +310,7 @@ mod tests {
             capture: None,
             threads: vec![join],
             layout: None,
+            clipboard_workers: Default::default(),
         });
         // Checks and subsequent starts must both see a free slot after joining
         // the old workers; their final writes cannot overwrite a new session.
@@ -307,6 +333,7 @@ mod tests {
             capture: None,
             threads: vec![],
             layout: None,
+            clipboard_workers: Default::default(),
         });
         assert!(engine.is_running());
         assert!(!stop.load(Ordering::Acquire));

@@ -1,7 +1,8 @@
 mod metrics;
 pub mod protocol;
-mod stream;
+pub(crate) mod stream;
 
+use crate::clipboard::{self, Gate as ClipboardGate};
 use crate::config::{AppConfig, ConfigHandle};
 use crate::error;
 use crate::input::{
@@ -18,7 +19,8 @@ use metrics::RttEstimator;
 use protocol::{
     build_pake_accept, build_pake_hello, decode_u64, derive_session_keys, encode_u64,
     parse_pake_accept, parse_pake_hello, random_sid, transcript_hash, Handshake, Session, Side,
-    CONFIRM_PAYLOAD, TYPE_BYE, TYPE_CONFIRM, TYPE_CONFIRM_ACK, TYPE_PING, TYPE_PONG,
+    CONFIRM_PAYLOAD, TYPE_BYE, TYPE_CLIPBOARD_OFFER, TYPE_CLIPBOARD_STATE, TYPE_CONFIRM,
+    TYPE_CONFIRM_ACK, TYPE_PING, TYPE_PONG,
 };
 use rand::RngCore;
 use serde::Serialize;
@@ -44,8 +46,8 @@ const SLOW_INPUT_INTERVAL: Duration = Duration::from_millis(8);
 const MAX_PEERS: usize = 8;
 const MAX_PENDING: usize = 8;
 const POLL_BUDGET: usize = 64;
-const PAKE_ID_CONTROLLER: &[u8] = b"rx-switch v1 controller";
-const PAKE_ID_AGENT: &[u8] = b"rx-switch v1 agent";
+const PAKE_ID_CONTROLLER: &[u8] = b"rx-switch v2 controller";
+const PAKE_ID_AGENT: &[u8] = b"rx-switch v2 agent";
 
 type NetResult<T> = Result<T, String>;
 
@@ -273,6 +275,10 @@ struct PeerSession {
     reconcile: ReconcileState,
     last_move: Instant,
     last_reconcile: Instant,
+    clipboard: Option<clipboard::Context>,
+    clipboard_gate: ClipboardGate,
+    clipboard_worker: Option<clipboard::Worker>,
+    clipboard_retry: Instant,
 }
 
 fn pointer_interval(rtt: &RttEstimator) -> Duration {
@@ -308,6 +314,19 @@ impl PeerSession {
                 InputMsg::Event(event)
             }
             InputMsg::Reconcile(mut state) => {
+                if let Some(epoch) = self.clipboard_gate.activate(state.active) {
+                    if self.clipboard.is_some() {
+                        self.link.send(TYPE_CLIPBOARD_STATE, &epoch.to_be_bytes())?;
+                        if !state.active {
+                            if let Some(context) = &self.clipboard {
+                                context.status.update(|s| {
+                                    s.clipboard_state = None;
+                                    s.clipboard_error = None;
+                                });
+                            }
+                        }
+                    }
+                }
                 self.reconcile = state;
                 self.last_reconcile = Instant::now();
                 if adapt {
@@ -321,6 +340,32 @@ impl PeerSession {
     }
 
     fn poll(&mut self, now: Instant, active: bool, adapt: bool) -> NetResult<()> {
+        if self
+            .clipboard_worker
+            .as_ref()
+            .is_some_and(|worker| worker.finished())
+        {
+            self.clipboard_worker = None;
+            self.clipboard_retry = now + Duration::from_secs(1);
+        }
+        if self.clipboard_worker.is_none() && now >= self.clipboard_retry {
+            if let Some(context) = &self.clipboard {
+                match clipboard::Worker::listen(
+                    self.link.wire.local_ip().map_err(|e| e.to_string())?,
+                    context.clone(),
+                    self.clipboard_gate.clone(),
+                ) {
+                    Ok((worker, offer)) => {
+                        self.clipboard_worker = Some(worker);
+                        self.link.send(TYPE_CLIPBOARD_OFFER, &offer.encode())?;
+                    }
+                    Err(e) => {
+                        log::warn!("clipboard listener failed: {e}");
+                        self.clipboard_retry = now + Duration::from_secs(1);
+                    }
+                }
+            }
+        }
         for _ in 0..POLL_BUDGET {
             let Some((kind, payload)) = self.link.receive()? else {
                 break;
@@ -447,6 +492,7 @@ struct Hub {
     active_target: Option<DeviceId>,
     limiters: HashMap<IpAddr, PakeLimiter>,
     last_status_refresh: Instant,
+    clipboard: Option<clipboard::Context>,
 }
 
 impl Hub {
@@ -538,6 +584,10 @@ impl Hub {
             reconcile: ReconcileState::INACTIVE,
             last_move: now,
             last_reconcile: now,
+            clipboard: self.clipboard.clone(),
+            clipboard_gate: ClipboardGate::default(),
+            clipboard_worker: None,
+            clipboard_retry: now,
         };
         peer.link
             .send_input(InputMsg::Reconcile(ReconcileState::INACTIVE))?;
@@ -608,6 +658,7 @@ impl Hub {
 
     fn remove_peer(&mut self, device: DeviceId) {
         if let Some(peer) = self.peers.remove(&device) {
+            peer.clipboard_gate.set(0);
             if self.active_target == Some(device) {
                 self.active_target = None;
             }
@@ -706,6 +757,7 @@ pub fn start_controller(
     capture_rx: Receiver<CaptureMsg>,
     stop: Arc<AtomicBool>,
     status: Status,
+    clipboard: Option<clipboard::Context>,
 ) -> NetResult<JoinHandle<()>> {
     let ip = config.local_ipv4()?;
     let (listener, pairing_code) = bind_listener(ip, &config.last_invite)?;
@@ -753,6 +805,7 @@ pub fn start_controller(
         active_target: None,
         limiters: HashMap::new(),
         last_status_refresh: Instant::now(),
+        clipboard,
     };
     log::info!("controller listening on {ip} via TCP");
     thread::Builder::new()
@@ -869,6 +922,7 @@ pub fn start_agent(
     inject_tx: crossbeam_channel::Sender<InputMsg>,
     stop: Arc<AtomicBool>,
     status: Status,
+    clipboard: Option<clipboard::Context>,
 ) -> NetResult<JoinHandle<()>> {
     start_agent_with_policy(
         config,
@@ -876,6 +930,7 @@ pub fn start_agent(
         inject_tx,
         stop,
         status,
+        clipboard,
         AgentRetryPolicy::default(),
     )
 }
@@ -886,6 +941,7 @@ fn start_agent_with_policy(
     inject_tx: crossbeam_channel::Sender<InputMsg>,
     stop: Arc<AtomicBool>,
     status: Status,
+    clipboard: Option<clipboard::Context>,
     retry: AgentRetryPolicy,
 ) -> NetResult<JoinHandle<()>> {
     let invite = Invite::decode(pairing_code).map_err(|_| error::code("E_PAIRING_CODE"))?;
@@ -930,7 +986,15 @@ fn start_agent_with_policy(
                     deadline,
                 )
                 .and_then(|(link, accept)| {
-                    let result = run_agent(link, accept, controller, &inject_tx, &stop, &status);
+                    let result = run_agent(
+                        link,
+                        accept,
+                        controller,
+                        &inject_tx,
+                        &stop,
+                        &status,
+                        clipboard.clone(),
+                    );
                     // A working authenticated link gets a longer recovery
                     // window after it disconnects. Failed attempts never extend
                     // either deadline, including stalled handshakes.
@@ -985,7 +1049,17 @@ fn run_agent(
     inject_tx: &crossbeam_channel::Sender<InputMsg>,
     stop: &AtomicBool,
     status: &Status,
+    clipboard: Option<clipboard::Context>,
 ) -> NetResult<()> {
+    let clipboard_gate = ClipboardGate::default();
+    let mut clipboard_worker = None;
+    struct ClearGate(ClipboardGate);
+    impl Drop for ClearGate {
+        fn drop(&mut self) {
+            self.0.set(0);
+        }
+    }
+    let _clear_clipboard_gate = ClearGate(clipboard_gate.clone());
     let _ = inject_tx.send(InputMsg::Reset);
     status.update(|s| {
         s.connected = true;
@@ -1011,6 +1085,29 @@ fn run_agent(
                 break;
             };
             if link.heartbeat(kind, &payload)? {
+                continue;
+            }
+            if kind == TYPE_CLIPBOARD_STATE {
+                let epoch = decode_u64(&payload).map_err(|e| e.to_string())?;
+                clipboard_gate.set(epoch);
+                if epoch == 0 {
+                    status.update(|s| {
+                        s.clipboard_state = None;
+                        s.clipboard_error = None;
+                    });
+                }
+                continue;
+            }
+            if kind == TYPE_CLIPBOARD_OFFER {
+                let offer = clipboard::Offer::decode(&payload)?;
+                if let Some(context) = &clipboard {
+                    clipboard_worker = Some(clipboard::Worker::connect(
+                        controller.ip(),
+                        offer,
+                        context.clone(),
+                        clipboard_gate.clone(),
+                    )?);
+                }
                 continue;
             }
             let input = protocol::decode_command(kind, &payload).map_err(|e| e.to_string())?;
@@ -1043,6 +1140,8 @@ fn run_agent(
         }
         thread::sleep(POLL_INTERVAL);
     }
+    clipboard_gate.set(0);
+    drop(clipboard_worker);
     let _ = link.send(TYPE_BYE, &[]);
     let _ = link.wire.flush();
     Ok(())
@@ -1095,8 +1194,9 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let status = Status::new(Some(ScreenInfo::new(1920, 1080)));
         let (tx, rx) = unbounded();
-        let join = start_agent_with_policy(&config, code, tx, stop.clone(), status.clone(), retry)
-            .unwrap();
+        let join =
+            start_agent_with_policy(&config, code, tx, stop.clone(), status.clone(), None, retry)
+                .unwrap();
         (
             Worker {
                 stop,
@@ -1163,6 +1263,7 @@ mod tests {
                 rx,
                 stop.clone(),
                 status.clone(),
+                None,
             )
             .unwrap();
             let code = status.snapshot().pairing_code.unwrap();
@@ -1188,7 +1289,8 @@ mod tests {
             let stop = Arc::new(AtomicBool::new(false));
             let status = Status::new(None);
             let (tx, rx) = unbounded();
-            let join = start_agent(&config, &self.code, tx, stop.clone(), status.clone()).unwrap();
+            let join =
+                start_agent(&config, &self.code, tx, stop.clone(), status.clone(), None).unwrap();
             assert!(
                 wait_until(|| status.snapshot().connected
                     && self
