@@ -302,6 +302,15 @@ fn pointer_interval(rtt: &RttEstimator) -> Duration {
 }
 
 impl PeerSession {
+    fn select_clipboard(&mut self, selected: bool) -> NetResult<()> {
+        if let Some(epoch) = self.clipboard_gate.activate(selected) {
+            if self.clipboard.is_some() {
+                self.link.send(TYPE_CLIPBOARD_STATE, &epoch.to_be_bytes())?;
+            }
+        }
+        Ok(())
+    }
+
     fn flush_pointer(&mut self) -> NetResult<()> {
         if let Some(input) = self.pending_pointer.take() {
             self.link.send_input(InputMsg::Pointer(input))?;
@@ -326,19 +335,6 @@ impl PeerSession {
                 InputMsg::Event(event)
             }
             InputMsg::Reconcile(mut state) => {
-                if let Some(epoch) = self.clipboard_gate.activate(state.active) {
-                    if self.clipboard.is_some() {
-                        self.link.send(TYPE_CLIPBOARD_STATE, &epoch.to_be_bytes())?;
-                        if !state.active {
-                            if let Some(context) = &self.clipboard {
-                                context.status.update(|s| {
-                                    s.clipboard_state = None;
-                                    s.clipboard_error = None;
-                                });
-                            }
-                        }
-                    }
-                }
                 self.reconcile = state;
                 self.last_reconcile = Instant::now();
                 if adapt {
@@ -512,12 +508,49 @@ struct Hub {
     peers: HashMap<DeviceId, PeerSession>,
     pending: Vec<PendingConnection>,
     active_target: Option<DeviceId>,
+    clipboard_target: Option<DeviceId>,
     limiters: HashMap<IpAddr, PakeLimiter>,
     last_status_refresh: Instant,
     clipboard: Option<clipboard::Context>,
 }
 
 impl Hub {
+    fn select_clipboard(&mut self, device: Option<DeviceId>) {
+        let device = device.filter(|id| self.peers.contains_key(id));
+        if self.clipboard_target == device {
+            return;
+        }
+        let mut failed = Vec::new();
+        // Stop the previous gate before activating the replacement, without
+        // making the input thread wait for native clipboard or file I/O.
+        if let Some(old) = self.clipboard_target.take() {
+            if let Some(peer) = self.peers.get_mut(&old) {
+                if let Err(error) = peer.select_clipboard(false) {
+                    log::warn!("clipboard selection release failed: {error}");
+                    failed.push(old);
+                }
+            }
+        }
+        self.status.update(|s| {
+            s.clipboard_state = None;
+            s.clipboard_error = None;
+            s.clipboard_bytes = 0;
+            s.clipboard_total = 0;
+        });
+        self.clipboard_target = device;
+        if let Some(id) = device {
+            if let Some(peer) = self.peers.get_mut(&id) {
+                if let Err(error) = peer.select_clipboard(true) {
+                    log::warn!("clipboard selection failed: {error}");
+                    failed.push(id);
+                }
+            }
+        }
+        for id in failed {
+            self.remove_peer(id);
+        }
+    }
+
     fn handle_capture(&mut self, message: CaptureMsg) {
         let device = message.device;
         if !self
@@ -542,6 +575,9 @@ impl Hub {
                 self.active_target = Some(device);
             } else if !state.active && self.active_target == Some(device) {
                 self.active_target = None;
+            }
+            if state.active {
+                self.select_clipboard(Some(device));
             }
         }
         if let Some(peer) = self.peers.get_mut(&device) {
@@ -614,6 +650,9 @@ impl Hub {
             .send_input(InputMsg::Reconcile(ReconcileState::INACTIVE))?;
         peer.link.wire.flush().map_err(|e| e.to_string())?;
         self.peers.insert(device, peer);
+        if self.clipboard_target.is_none() && self.peers.len() == 1 {
+            self.select_clipboard(Some(device));
+        }
         self.ensure_placement(device, hello.platform, pending.addr, hello.screen);
         self.refresh_layout();
         self.refresh_status();
@@ -680,6 +719,15 @@ impl Hub {
     fn remove_peer(&mut self, device: DeviceId) {
         if let Some(peer) = self.peers.remove(&device) {
             peer.clipboard_gate.set(0);
+            if self.clipboard_target == Some(device) {
+                self.clipboard_target = None;
+                self.status.update(|s| {
+                    s.clipboard_state = None;
+                    s.clipboard_error = None;
+                    s.clipboard_bytes = 0;
+                    s.clipboard_total = 0;
+                });
+            }
             if self.active_target == Some(device) {
                 self.active_target = None;
             }
@@ -767,7 +815,9 @@ impl Hub {
     }
 
     fn shutdown(&mut self) {
+        self.clipboard_target = None;
         for peer in self.peers.values_mut() {
+            let _ = peer.select_clipboard(false);
             let _ = peer.capture(InputMsg::Reconcile(ReconcileState::INACTIVE), false);
             let _ = peer.link.send(TYPE_BYE, &[]);
             let _ = peer.link.wire.flush();
@@ -786,6 +836,9 @@ pub fn start_controller(
 ) -> NetResult<JoinHandle<()>> {
     let ip = config.local_ipv4()?;
     let (listener, pairing_code) = bind_listener(ip, &config.last_invite)?;
+    let listen_addr = listener
+        .local_addr()
+        .map_err(|e| error::detail("E_NET_SOCKET", e))?;
     let listener = io_runtime::listener(listener).map_err(|e| error::detail("E_NET_SOCKET", e))?;
     if let Err(e) = config_handle.update(|c| {
         c.last_invite = pairing_code.clone();
@@ -828,11 +881,12 @@ pub fn start_controller(
         peers: HashMap::new(),
         pending: Vec::new(),
         active_target: None,
+        clipboard_target: None,
         limiters: HashMap::new(),
         last_status_refresh: Instant::now(),
         clipboard,
     };
-    log::info!("controller listening on {ip} via TCP");
+    log::info!("controller listening on {listen_addr} via TCP");
     thread::Builder::new()
         .name("rx-switch-controller-hub".into())
         .spawn(move || io_runtime::run(run_hub(hub, capture_rx, stop)))
@@ -903,6 +957,10 @@ async fn run_hub(mut hub: Hub, mut capture_rx: input::CaptureReceiver, stop: Arc
         s.peer = None;
         s.devices.clear();
         s.target_device = None;
+        s.clipboard_state = None;
+        s.clipboard_error = None;
+        s.clipboard_bytes = 0;
+        s.clipboard_total = 0;
     });
 }
 
@@ -951,7 +1009,13 @@ async fn connect_agent_async(
         stop,
     )
     .await
-    .map_err(|e| error::detail("NET_NO_RESPONSE", e))?;
+    .map_err(|e| {
+        error::detail(
+            "NET_NO_RESPONSE",
+            format!("TCP connect to {controller}: {e}"),
+        )
+    })?;
+    log::debug!("TCP connected to {controller}; starting authentication");
     let mut wire = FramedStream::from_async(socket, status.clone(), stream::MAX_FRAME)
         .map_err(|e| error::detail("E_NET_SOCKET", e))?;
     let sid = random_sid();
@@ -1021,6 +1085,7 @@ fn start_agent_with_policy(
     io_runtime::handle().map_err(|e| error::detail("E_NET_THREAD", e))?;
     let invite = Invite::decode(pairing_code).map_err(|_| error::code("E_PAIRING_CODE"))?;
     let controller = SocketAddr::new(IpAddr::V4(invite.ip), invite.port);
+    log::info!("agent connecting to {controller} via TCP");
     let code = invite::normalize_code(pairing_code);
     let local_screen = local_screen_or_zero();
     let local_device = config.device_id_bytes()?;
@@ -1099,10 +1164,14 @@ fn start_agent_with_policy(
                         s.peer_platform = None;
                         s.devices.clear();
                         s.target_device = None;
+                        s.clipboard_state = None;
+                        s.clipboard_error = None;
+                        s.clipboard_bytes = 0;
+                        s.clipboard_total = 0;
                     });
                     if let Err(e) = result {
-                        log::debug!("agent connection ended: {e}");
                         if !stop.load(Ordering::Acquire) {
+                            log::info!("agent connection to {controller} ended: {e}");
                             last_error = Some(e.clone());
                             status.set_error("NET_PEER_DISCONNECTED", Some(e));
                         }
@@ -1178,6 +1247,8 @@ async fn run_agent(
                     status.update(|s| {
                         s.clipboard_state = None;
                         s.clipboard_error = None;
+                        s.clipboard_bytes = 0;
+                        s.clipboard_total = 0;
                     });
                 }
                 continue;
@@ -1352,6 +1423,10 @@ mod tests {
         }
 
         fn with_code(code: &str) -> Self {
+            Self::with_services(code, false)
+        }
+
+        fn with_services(code: &str, enable_clipboard: bool) -> Self {
             let config = AppConfig {
                 role: Role::Controller,
                 local_ip: "127.0.0.1".into(),
@@ -1372,6 +1447,13 @@ mod tests {
             let (tx, rx) = input::capture_channel();
             let stop = Arc::new(AtomicBool::new(false));
             let status = Status::new(None);
+            let clipboard = enable_clipboard.then(|| clipboard::Context {
+                config: handle.clone(),
+                status: status.clone(),
+                cache: Default::default(),
+                retired: Default::default(),
+                access: Default::default(),
+            });
             let join = start_controller(
                 &config,
                 handle,
@@ -1379,7 +1461,7 @@ mod tests {
                 rx,
                 stop.clone(),
                 status.clone(),
-                None,
+                clipboard,
             )
             .unwrap();
             let code = status.snapshot().pairing_code.unwrap();
@@ -1504,6 +1586,112 @@ mod tests {
             InputMsg::Event(e) => e,
             _ => unreachable!(),
         }
+    }
+
+    fn clipboard_link(controller: &Controller, byte: u8) -> Link {
+        let invite = Invite::decode(&controller.code).unwrap();
+        let (link, _, _) = connect_agent(
+            SocketAddr::from((invite.ip, invite.port)),
+            &controller.code,
+            ScreenInfo::new(1920, 1080),
+            device(byte),
+            &AtomicBool::new(false),
+            &Status::default(),
+            Instant::now() + HANDSHAKE_TIMEOUT,
+        )
+        .unwrap();
+        assert!(wait_until(|| controller
+            .layout
+            .snapshot()
+            .1
+            .screen_spec(crate::layout::ScreenId::Device(device(byte)))
+            .is_some_and(|screen| screen.online)));
+        link
+    }
+
+    fn clipboard_epoch_until_reconcile(link: &mut Link, active: bool, mut epoch: u64) -> u64 {
+        assert!(wait_until(|| {
+            while let Some((kind, payload)) = link.receive().unwrap() {
+                if link.heartbeat(kind, &payload).unwrap() {
+                    continue;
+                }
+                if kind == TYPE_CLIPBOARD_STATE {
+                    epoch = decode_u64(&payload).unwrap();
+                } else if matches!(protocol::decode_command(kind, &payload),
+                    Ok(InputMsg::Reconcile(state)) if state.active == active)
+                {
+                    return true;
+                }
+            }
+            false
+        }));
+        epoch
+    }
+
+    fn next_clipboard_epoch(link: &mut Link) -> u64 {
+        let mut epoch = None;
+        assert!(wait_until(|| {
+            while let Some((kind, payload)) = link.receive().unwrap() {
+                if link.heartbeat(kind, &payload).unwrap() {
+                    continue;
+                }
+                if kind == TYPE_CLIPBOARD_STATE {
+                    epoch = Some(decode_u64(&payload).unwrap());
+                    return true;
+                }
+            }
+            false
+        }));
+        epoch.unwrap()
+    }
+
+    #[test]
+    fn the_first_agent_is_selected_for_clipboard_before_input_activation() {
+        let controller = Controller::with_services("", true);
+        let mut a = clipboard_link(&controller, 0x83);
+        clipboard_epoch_until_reconcile(&mut a, false, 0);
+        let selected = next_clipboard_epoch(&mut a);
+        assert_ne!(selected, 0);
+        assert!(!controller.worker.status.snapshot().remote_active);
+        let mut b = clipboard_link(&controller, 0x84);
+        clipboard_epoch_until_reconcile(&mut b, false, 0);
+        controller.send(0x83, active());
+        assert_eq!(
+            clipboard_epoch_until_reconcile(&mut a, true, selected),
+            selected,
+            "a newly connected agent must not steal the existing clipboard selection"
+        );
+    }
+
+    #[test]
+    fn returning_to_host_keeps_the_clipboard_selection_and_switching_replaces_it() {
+        let controller = Controller::with_services("", true);
+        let mut a = clipboard_link(&controller, 0x81);
+        clipboard_epoch_until_reconcile(&mut a, false, 0);
+        let mut b = clipboard_link(&controller, 0x82);
+        clipboard_epoch_until_reconcile(&mut b, false, 0);
+        controller.send(0x81, active());
+        let selected = clipboard_epoch_until_reconcile(&mut a, true, 0);
+        assert_ne!(selected, 0);
+        controller.send(0x81, InputMsg::Reconcile(ReconcileState::INACTIVE));
+        assert_eq!(
+            clipboard_epoch_until_reconcile(&mut a, false, selected),
+            selected,
+            "returning to the host must not cancel a copied clipboard batch"
+        );
+        controller.send(0x81, active());
+        assert_eq!(
+            clipboard_epoch_until_reconcile(&mut a, true, selected),
+            selected,
+            "re-entering the same device must preserve its clipboard session"
+        );
+        controller.send(0x82, active());
+        assert_ne!(clipboard_epoch_until_reconcile(&mut b, true, 0), 0);
+        assert_eq!(
+            next_clipboard_epoch(&mut a),
+            0,
+            "switching devices must stop clipboard exchange with the previous device"
+        );
     }
 
     #[test]
@@ -1824,8 +2012,11 @@ mod tests {
         );
         drop(controller);
         recv_matching(&rx, |message| matches!(message, InputMsg::Reset));
-        let status = agent.status.snapshot();
-        assert!(status.running && !status.connected && !status.remote_active);
+        // Reset is queued before the worker publishes disconnected status.
+        assert!(wait_until(|| {
+            let status = agent.status.snapshot();
+            status.running && !status.connected && !status.remote_active
+        }));
         assert!(wait_until(|| !agent.status.snapshot().running));
         assert_eq!(
             agent.status.snapshot().last_error_code.as_deref(),

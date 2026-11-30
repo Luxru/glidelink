@@ -14,6 +14,7 @@ const els = {
   networkGroup: document.getElementById("networkGroup"),
   adaptModifiers: document.getElementById("adaptModifiers"),
   clipboardSync: document.getElementById("clipboardSync"),
+  clipboardStatusRow: document.getElementById("clipboardStatusRow"),
   clipboardStatus: document.getElementById("clipboardStatus"),
   interfaceSelect: document.getElementById("interfaceSelect"),
   selectedIp: document.getElementById("selectedIp"),
@@ -130,9 +131,9 @@ async function selectController(profile) {
 
 const WORLD_UNIT = 220;
 const LAYOUT_PADDING = 28;
-const LAYOUT_SNAP = 0.12;
 
 let dragState = null;
+let layoutSaving = false;
 
 const PAGES = {
   session: "page.session.title",
@@ -344,7 +345,7 @@ function updateStartLabel() {
 }
 
 function layoutDisabled() {
-  return ui.role === "agent" || ui.loading || Boolean(ui.lastStatus?.remoteActive);
+  return ui.role === "agent" || ui.loading || layoutSaving || Boolean(ui.lastStatus?.remoteActive);
 }
 
 function screenAspect(screen) {
@@ -493,38 +494,6 @@ function renderLayout() {
   els.layoutStage.classList.toggle("is-disabled", layoutDisabled());
 }
 
-function snapDevicePosition(device, allRects) {
-  const threshold = LAYOUT_SNAP;
-  const rect = { ...device.rect };
-  let x = Math.round(rect.x / 0.05) * 0.05;
-  let y = Math.round(rect.y / 0.05) * 0.05;
-  let bestX = threshold;
-  let bestY = threshold;
-  for (const other of allRects) {
-    for (const edge of [other.x, other.x + other.w, other.x - rect.w, other.x + other.w - rect.w]) {
-      const distance = Math.abs(x - edge);
-      if (distance < bestX) {
-        bestX = distance;
-        x = edge;
-      }
-    }
-    for (const edge of [other.y, other.y + other.h, other.y - rect.h, other.y + other.h - rect.h]) {
-      const distance = Math.abs(y - edge);
-      if (distance < bestY) {
-        bestY = distance;
-        y = edge;
-      }
-    }
-  }
-  return { ...rect, x, y };
-}
-
-function rectsOverlap(a, b) {
-  const overlapX = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
-  const overlapY = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
-  return overlapX > 0.0005 && overlapY > 0.0005;
-}
-
 function onDevicePointerDown(event) {
   if (layoutDisabled() || event.button !== 0 || !els.layoutWorld) return;
   const card = event.target.closest(".device-screen");
@@ -534,6 +503,9 @@ function onDevicePointerDown(event) {
   if (!placement) return;
   const view = ui.layoutView;
   if (!view) return;
+  const { host, devices } = buildLayoutItems();
+  const current = devices.find(device => device.id === deviceId);
+  if (!current) return;
   dragState = {
     pointerId: event.pointerId,
     deviceId,
@@ -545,6 +517,8 @@ function onDevicePointerDown(event) {
     scale: view.scale || 1,
     minX: view.minX || 0,
     minY: view.minY || 0,
+    rect: current.rect,
+    others: [host, ...devices.filter(device => device.id !== deviceId).map(device => device.rect)],
     moved: false,
   };
   card.setPointerCapture?.(event.pointerId);
@@ -559,20 +533,22 @@ function onDevicePointerMove(event) {
   const dx = (event.clientX - dragState.startX) / worldScale;
   const dy = (event.clientY - dragState.startY) / worldScale;
   if (Math.hypot(dx, dy) > 0.01) dragState.moved = true;
-  const x = dragState.origX + dx;
-  const y = dragState.origY + dy;
+  if (!dragState.moved) return;
+  dragState.rawRect = { ...dragState.rect, x: dragState.origX + dx, y: dragState.origY + dy };
+  const snapped = window.ScreenLayout.snap(dragState.rawRect, dragState.others);
+  if (!snapped) return;
   const placement = (ui.devices || []).find((device) => device.id === dragState.deviceId);
   if (placement) {
-    placement.x = x;
-    placement.y = y;
+    placement.x = snapped.x;
+    placement.y = snapped.y;
   }
-  dragState.card.style.left = `${(x - dragState.minX) * WORLD_UNIT}px`;
-  dragState.card.style.top = `${(y - dragState.minY) * WORLD_UNIT}px`;
+  dragState.card.style.left = `${(snapped.x - dragState.minX) * WORLD_UNIT}px`;
+  dragState.card.style.top = `${(snapped.y - dragState.minY) * WORLD_UNIT}px`;
   event.preventDefault();
 }
 
-async function onDevicePointerUp(event) {
-  if (!dragState || event.pointerId !== dragState.pointerId) return;
+function takeDeviceDrag(event) {
+  if (!dragState || event.pointerId !== dragState.pointerId) return null;
   const state = dragState;
   dragState = null;
   state.card.classList.remove("is-dragging");
@@ -580,6 +556,27 @@ async function onDevicePointerUp(event) {
   if (state.card.hasPointerCapture?.(event.pointerId)) {
     state.card.releasePointerCapture(event.pointerId);
   }
+  return state;
+}
+
+function restoreDevicePosition(state) {
+  const placement = (ui.devices || []).find(device => device.id === state.deviceId);
+  if (placement) {
+    placement.x = state.origX;
+    placement.y = state.origY;
+  }
+}
+
+function onDevicePointerCancel(event) {
+  const state = takeDeviceDrag(event);
+  if (!state) return;
+  restoreDevicePosition(state);
+  renderLayout();
+}
+
+async function onDevicePointerUp(event) {
+  const state = takeDeviceDrag(event);
+  if (!state) return;
   if (!state.moved) {
     renderLayout();
     return;
@@ -592,14 +589,10 @@ async function onDevicePointerUp(event) {
     return;
   }
   const others = [host, ...devices.filter((device) => device.id !== state.deviceId).map((device) => device.rect)];
-  const snapped = snapDevicePosition(current, others);
-  const overlap = others.some((rect) => rectsOverlap(snapped, rect));
-  if (overlap) {
-    const placement = (ui.devices || []).find((device) => device.id === state.deviceId);
-    if (placement) {
-      placement.x = state.origX;
-      placement.y = state.origY;
-    }
+  const raw = state.rawRect || current.rect;
+  const snapped = window.ScreenLayout.snap({ ...current.rect, x: raw.x, y: raw.y }, others);
+  if (!snapped) {
+    restoreDevicePosition(state);
     showToast(t("layout.overlap"));
     renderLayout();
     return;
@@ -610,6 +603,8 @@ async function onDevicePointerUp(event) {
     placement.x = snapped.x;
     placement.y = snapped.y;
   }
+  layoutSaving = true;
+  renderLayout();
   try {
     const config = await withTimeout(invoke("save_layout", {
       devices: (ui.devices || []).map(({ id, label, x, y, screen }) => ({
@@ -621,13 +616,13 @@ async function onDevicePointerUp(event) {
       })),
     }));
     ui.savedConfig = config;
+    ui.devices = Array.isArray(config.layout) ? config.layout : [];
     if (ui.lastState) ui.lastState.config = config;
   } catch (error) {
-    if (placement) {
-      placement.x = state.origX;
-      placement.y = state.origY;
-    }
+    restoreDevicePosition(state);
     setError(errorToRaw(error));
+  } finally {
+    layoutSaving = false;
   }
   renderLayout();
 }
@@ -845,7 +840,7 @@ function applyState(state) {
     ui.savedConfig = config;
     ui.lastPairingCode = state.preferredControllerCode || config.lastPairingCode || ui.lastPairingCode || "";
     ui.lastListenCode = config.lastInvite || ui.lastListenCode || "";
-    if (!dragState) {
+    if (!dragState && !layoutSaving) {
       ui.devices = Array.isArray(config.layout) ? config.layout : [];
     }
   }
@@ -973,13 +968,22 @@ function applyState(state) {
   window.AppSelect.sync();
   updateControllerPicker();
   updateStats(status);
-  const clipboardState = !ui.clipboardSync ? "off" : (status.clipboardState || "idle");
-  const clipboardProgress = status.clipboardTotal > 0
+  updateClipboardStatus(status);
+}
+
+function updateClipboardStatus(status) {
+  const state = status.clipboardState;
+  const visible = ui.clipboardSync && ["sending", "receiving", "synced", "error"].includes(state);
+  els.clipboardStatusRow.hidden = !visible;
+  els.clipboardStatus.textContent = "";
+  els.clipboardStatus.title = "";
+  if (!visible) return;
+  const progress = status.clipboardTotal > 0
     ? ` ${Math.min(100, Math.floor(status.clipboardBytes * 100 / status.clipboardTotal))}%` : "";
-  els.clipboardStatus.textContent = t(`clipboard.${clipboardState}`)
-    + (["sending", "receiving"].includes(clipboardState) ? clipboardProgress : "");
+  els.clipboardStatus.textContent = t(`clipboard.${state}`)
+    + (["sending", "receiving"].includes(state) ? progress : "");
   els.clipboardStatus.title = status.clipboardError || "";
-  if (clipboardState === "error") {
+  if (state === "error") {
     const detail = String(status.clipboardError || "");
     const errorKey = detail.includes("exceeds 1 GB") ? "tooLarge"
       : detail.includes("16 MiB") ? "textTooLarge"
@@ -1123,13 +1127,8 @@ function initEvents() {
   els.layoutWorld.addEventListener("pointerdown", onDevicePointerDown);
   els.layoutWorld.addEventListener("pointermove", onDevicePointerMove);
   els.layoutWorld.addEventListener("pointerup", onDevicePointerUp);
-  els.layoutWorld.addEventListener("pointercancel", onDevicePointerUp);
-  els.layoutWorld.addEventListener("lostpointercapture", () => {
-    if (!dragState) return;
-    dragState = null;
-    els.layoutStage.classList.remove("is-dragging");
-    renderLayout();
-  });
+  els.layoutWorld.addEventListener("pointercancel", onDevicePointerCancel);
+  els.layoutWorld.addEventListener("lostpointercapture", onDevicePointerCancel);
 
   els.copyPasscode.addEventListener("click", copyPasscode);
   els.logLevel.addEventListener("change", () => {

@@ -496,13 +496,6 @@ input {
   min-width: 0;
 }
 
-.setting-row.clipboard-details {
-  align-items: flex-start;
-  flex-direction: column;
-  gap: 5px;
-  padding-block: 10px;
-}
-
 .clipboard-details .value {
   text-align: left;
   overflow-wrap: anywhere;

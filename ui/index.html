@@ -198,7 +198,7 @@
             </div>
           </div>
           <p class="layout-hint" data-i18n="layout.dragHint">
-            Drag to arrange. Touching edges allow direct traversal.
+            Drag to arrange. Edges snap to adjacent screens.
           </p>
         </section>
 
@@ -238,10 +238,11 @@
                 <label for="clipboardSync" data-i18n="settings.clipboardSync">Automatic clipboard sync</label>
                 <input id="clipboardSync" class="toggle-input" type="checkbox" checked />
               </div>
-              <div class="separator"></div>
-              <div class="setting-row clipboard-details">
-                <span data-i18n="settings.clipboardHint">Text, images, files &amp; folders · up to 1 GB</span>
-                <span id="clipboardStatus" class="value" role="status" aria-live="polite"></span>
+              <div id="clipboardStatusRow" hidden>
+                <div class="separator"></div>
+                <div class="setting-row clipboard-details">
+                  <span id="clipboardStatus" class="value" role="status" aria-live="polite"></span>
+                </div>
               </div>
             </div>
           </div>
@@ -394,6 +395,7 @@
   <script src="i18n.js"></script>
   <script src="select.js"></script>
   <script src="controller-history.js"></script>
+  <script src="layout-snap.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

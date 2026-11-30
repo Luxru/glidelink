@@ -40,17 +40,21 @@ impl Backend for Native {
 
     fn read(&mut self) -> Result<Option<Content>, String> {
         // File paths take precedence over Finder's image previews and text.
-        if let Ok(paths) = self.0.get().file_list() {
-            if !paths.is_empty() {
-                return Ok(Some(Content::Files(paths)));
-            }
+        match self.0.get().file_list() {
+            Ok(paths) if !paths.is_empty() => return Ok(Some(Content::Files(paths))),
+            Err(error @ arboard::Error::ClipboardOccupied) => return Err(error.to_string()),
+            _ => {}
         }
-        if let Ok(image) = self.0.get_image() {
-            return Ok(Some(Content::Image {
-                width: image.width,
-                height: image.height,
-                rgba: image.bytes.into_owned(),
-            }));
+        match self.0.get_image() {
+            Ok(image) => {
+                return Ok(Some(Content::Image {
+                    width: image.width,
+                    height: image.height,
+                    rgba: image.bytes.into_owned(),
+                }))
+            }
+            Err(error @ arboard::Error::ClipboardOccupied) => return Err(error.to_string()),
+            _ => {}
         }
         match self.0.get_text() {
             Ok(text) => Ok(Some(Content::Text(text))),

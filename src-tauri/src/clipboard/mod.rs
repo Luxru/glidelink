@@ -36,6 +36,8 @@ const HEARTBEAT: u8 = 48;
 const DONE: u8 = 49;
 const DISABLED: u8 = 50;
 const PROOF: &[u8] = b"rx-switch/clipboard/v2";
+const NATIVE_RETRY: Duration = Duration::from_millis(100);
+const PUBLISH_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub type Cache = Arc<Mutex<Option<TempDir>>>;
 pub type RetiredWorkers = Arc<Mutex<Vec<JoinHandle<()>>>>;
@@ -55,12 +57,19 @@ impl Context {
     }
 
     fn progress(&self, state: &str, bytes: u64, total: u64, error: Option<String>) {
+        let mut changed_error = None;
         self.status.update(|s| {
+            if error.is_some() && s.clipboard_error != error {
+                changed_error = error.clone();
+            }
             s.clipboard_state = Some(state.into());
             s.clipboard_bytes = bytes;
             s.clipboard_total = total;
             s.clipboard_error = error;
         });
+        if let Some(error) = changed_error {
+            log::warn!("clipboard sync failed: {error}");
+        }
     }
 }
 
@@ -138,9 +147,11 @@ impl Worker {
     }
 
     pub fn listen(ip: IpAddr, context: Context, gate: Gate) -> Result<(Self, Offer), String> {
-        let listener = TcpListener::bind((ip, 0)).map_err(|e| e.to_string())?;
+        let listener = TcpListener::bind((ip, 0))
+            .map_err(|e| format!("clipboard bind on {ip}:0 failed: {e}"))?;
+        let address = listener.local_addr().map_err(|e| e.to_string())?;
         let mut offer = Offer {
-            port: listener.local_addr().map_err(|e| e.to_string())?.port(),
+            port: address.port(),
             sid: rand::random(),
             c2a: [0; 32],
             a2c: [0; 32],
@@ -154,6 +165,7 @@ impl Worker {
             Connection::Listen(listener, offer.clone()),
             Side::Controller,
         )?;
+        log::info!("clipboard listening on {address} via TCP");
         Ok((worker, offer))
     }
 
@@ -186,6 +198,7 @@ impl Worker {
             .spawn(move || {
                 let result = io_runtime::run(async {
                     let (wire, cipher) = connection.authenticate(&context, &stopping).await?;
+                    log::debug!("clipboard channel authenticated");
                     let backend = Native::new()?;
                     sync(wire, cipher, side, &context, &gate, &stopping, backend).await
                 });
@@ -266,13 +279,12 @@ impl Connection {
                 Err("clipboard authentication timed out".into())
             }
             Self::Connect(ip, offer) => {
-                let socket = io_runtime::connect(
-                    SocketAddr::new(ip, offer.port),
-                    Instant::now() + Duration::from_millis(500),
-                    stop,
-                )
-                .await
-                .map_err(|e| e.to_string())?;
+                let address = SocketAddr::new(ip, offer.port);
+                log::info!("clipboard connecting to {address} via TCP");
+                let socket =
+                    io_runtime::connect(address, Instant::now() + Duration::from_millis(500), stop)
+                        .await
+                        .map_err(|e| format!("clipboard TCP connect to {address} failed: {e}"))?;
                 let mut wire = FramedStream::from_async(socket, context.status.clone(), FRAME)
                     .map_err(|e| e.to_string())?;
                 let mut cipher = offer.cipher(Side::Agent);
@@ -340,6 +352,16 @@ struct Incoming {
     started: Instant,
 }
 
+struct Publication {
+    content: content::Content,
+    directory: Option<TempDir>,
+    size: u64,
+    version: Version,
+    revision: u64,
+    retry_at: Instant,
+    expires: Instant,
+}
+
 impl Incoming {
     fn new(begin: Begin) -> Result<Self, String> {
         if begin.metadata == 0 || begin.metadata > MAX_META || begin.size > content::MAX_BYTES {
@@ -387,7 +409,8 @@ async fn sync(
     let mut revision = backend.revision();
     let mut outgoing: Option<Outgoing> = None;
     let mut incoming: Option<Incoming> = None;
-    let mut last_poll = Instant::now();
+    let mut publication: Option<Publication> = None;
+    let mut next_poll = Instant::now();
     let mut last_received = Instant::now();
     let mut last_heartbeat = Instant::now();
     let mut pending_initial = false;
@@ -401,9 +424,11 @@ async fn sync(
             ready = false;
             outgoing = None;
             incoming = None;
+            publication = None;
             version = Version::default();
             revision = backend.revision();
             pending_initial = is_controller && epoch != 0;
+            next_poll = Instant::now();
             if epoch != 0 {
                 context.progress("waiting", 0, 0, None);
                 wire.queue(cipher.encrypt_packet(READY, &epoch.to_be_bytes()))
@@ -426,6 +451,7 @@ async fn sync(
                 ready = false;
                 outgoing = None;
                 incoming = None;
+                publication = None;
                 version = Version::default();
                 revision = backend.revision();
                 if epoch != 0 {
@@ -442,6 +468,7 @@ async fn sync(
                     ready = true;
                     version = Version::default();
                     revision = backend.revision();
+                    next_poll = Instant::now();
                     // Acknowledge the selected epoch even if our READY was
                     // sent before the other side processed the input state.
                     wire.queue(cipher.encrypt_packet(READY, &epoch.to_be_bytes()))
@@ -465,6 +492,7 @@ async fn sync(
                     {
                         version = begin.version;
                         outgoing = None;
+                        publication = None;
                         incoming = Some(Incoming::new(begin)?);
                     } else {
                         incoming = None;
@@ -490,39 +518,20 @@ async fn sync(
                     if let Some(transfer) = incoming.take() {
                         let sink = transfer.sink.ok_or("incomplete clipboard metadata")?;
                         let (content, directory) = sink.finish().map_err(|e| e.to_string())?;
-                        let lock = context.access.lock().unwrap_or_else(|e| e.into_inner());
-                        if gate.epoch() == epoch
-                            && context.enabled()
-                            && !stop.load(Ordering::Acquire)
-                        {
-                            // Preserve a new local copy made while the remote data
-                            // was arriving, even between polling intervals.
-                            if backend.revision() == revision {
-                                backend.write(&content)?;
-                                revision = backend.revision();
-                                let previous = std::mem::replace(
-                                    &mut *context
-                                        .cache
-                                        .lock()
-                                        .map_err(|_| "clipboard cache lock poisoned")?,
-                                    directory,
-                                );
-                                drop(lock);
-                                drop(previous);
-                                context.progress(
-                                    "synced",
-                                    transfer.begin.size,
-                                    transfer.begin.size,
-                                    None,
-                                );
-                                wire.queue(cipher.encrypt_packet(DONE, &[]))
-                                    .map_err(|e| e.to_string())?;
-                            }
-                        }
+                        publication = Some(Publication {
+                            content,
+                            directory,
+                            size: transfer.begin.size,
+                            version: transfer.begin.version,
+                            revision,
+                            retry_at: Instant::now(),
+                            expires: Instant::now() + PUBLISH_TIMEOUT,
+                        });
                     }
                 }
                 CANCEL => {
                     incoming = None;
+                    publication = None;
                 }
                 DONE => {
                     context.progress("synced", 0, 0, None);
@@ -531,24 +540,28 @@ async fn sync(
             }
         }
         let now = Instant::now();
-        if ready
-            && epoch != 0
-            && (pending_initial || now.duration_since(last_poll) >= Duration::from_millis(100))
-        {
-            last_poll = now;
+        if ready && epoch != 0 && now >= next_poll {
+            next_poll = now + NATIVE_RETRY;
             let current = backend.revision();
             if pending_initial || current != revision {
-                pending_initial = false;
-                revision = current;
-                incoming = None;
-                outgoing = None;
-                wire.queue(cipher.encrypt_packet(CANCEL, &[]))
-                    .map_err(|e| e.to_string())?;
                 let snapshot = {
                     let _access = context.access.lock().unwrap_or_else(|e| e.into_inner());
-                    backend.read()
+                    backend.read().and_then(|content| {
+                        if backend.revision() == current {
+                            Ok(content)
+                        } else {
+                            Err("clipboard changed while reading; retrying".into())
+                        }
+                    })
                 };
-                match snapshot.and_then(|content| {
+                // Do not consume the revision on an OS read failure. In
+                // particular, OpenClipboard may be busy just after a copy.
+                let prepared = snapshot.map(|content| {
+                    pending_initial = false;
+                    revision = current;
+                    incoming = None;
+                    outgoing = None;
+                    publication = None;
                     content
                         .map(|c| {
                             prepare(c, || {
@@ -559,7 +572,12 @@ async fn sync(
                             .map_err(|e| e.to_string())
                         })
                         .transpose()
-                }) {
+                });
+                if prepared.is_ok() {
+                    wire.queue(cipher.encrypt_packet(CANCEL, &[]))
+                        .map_err(|e| e.to_string())?;
+                }
+                match prepared.and_then(|result| result) {
                     Ok(Some(prepared)) => {
                         if stop.load(Ordering::Acquire) || gate.epoch() != epoch {
                             continue;
@@ -591,7 +609,60 @@ async fn sync(
                     }
                     Ok(None) => {}
                     Err(e) => {
-                        context.progress("error", 0, 0, Some(e));
+                        if gate.epoch() == epoch
+                            && context.enabled()
+                            && !stop.load(Ordering::Acquire)
+                        {
+                            context.progress("error", 0, 0, Some(e));
+                        }
+                    }
+                }
+            }
+        }
+        if publication.as_ref().is_some_and(|p| now >= p.retry_at) {
+            let mut pending = publication.take().unwrap();
+            let lock = context.access.lock().unwrap_or_else(|e| e.into_inner());
+            // A newer local copy or a different selected device always wins,
+            // including while retrying a temporarily occupied clipboard.
+            if gate.epoch() == epoch
+                && context.enabled()
+                && !stop.load(Ordering::Acquire)
+                && version == pending.version
+                && backend.revision() == pending.revision
+            {
+                match backend.write(&pending.content) {
+                    Ok(()) => {
+                        revision = backend.revision();
+                        let previous = std::mem::replace(
+                            &mut *context
+                                .cache
+                                .lock()
+                                .map_err(|_| "clipboard cache lock poisoned")?,
+                            pending.directory,
+                        );
+                        drop(lock);
+                        drop(previous);
+                        if gate.epoch() == epoch
+                            && context.enabled()
+                            && !stop.load(Ordering::Acquire)
+                        {
+                            context.progress("synced", pending.size, pending.size, None);
+                            wire.queue(cipher.encrypt_packet(DONE, &[]))
+                                .map_err(|e| e.to_string())?;
+                        }
+                    }
+                    Err(error) => {
+                        drop(lock);
+                        if gate.epoch() == epoch
+                            && context.enabled()
+                            && !stop.load(Ordering::Acquire)
+                        {
+                            context.progress("error", 0, pending.size, Some(error));
+                        }
+                        if now < pending.expires {
+                            pending.retry_at = now + NATIVE_RETRY;
+                            publication = Some(pending);
+                        }
                     }
                 }
             }
@@ -674,6 +745,8 @@ mod tests {
         content: Arc<Mutex<Option<Content>>>,
         revision: Arc<AtomicU64>,
         writes: Arc<AtomicU64>,
+        read_failures: Arc<AtomicU64>,
+        write_failures: Arc<AtomicU64>,
     }
 
     impl Memory {
@@ -682,6 +755,8 @@ mod tests {
                 content: Arc::new(Mutex::new(Some(Content::Text(text.into())))),
                 revision: Arc::new(AtomicU64::new(1)),
                 writes: Arc::new(AtomicU64::new(0)),
+                read_failures: Arc::new(AtomicU64::new(0)),
+                write_failures: Arc::new(AtomicU64::new(0)),
             }
         }
         fn copy(&self, content: Content) {
@@ -691,6 +766,21 @@ mod tests {
         fn content(&self) -> Option<Content> {
             self.content.lock().unwrap().clone()
         }
+        fn consume_failure(counter: &AtomicU64) -> bool {
+            let mut remaining = counter.load(Ordering::Acquire);
+            while remaining != 0 {
+                match counter.compare_exchange_weak(
+                    remaining,
+                    remaining - 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return true,
+                    Err(current) => remaining = current,
+                }
+            }
+            false
+        }
     }
 
     impl Backend for Memory {
@@ -698,9 +788,15 @@ mod tests {
             self.revision.load(Ordering::Acquire)
         }
         fn read(&mut self) -> Result<Option<Content>, String> {
+            if Self::consume_failure(&self.read_failures) {
+                return Err("clipboard temporarily occupied".into());
+            }
             Ok(self.content())
         }
         fn write(&mut self, content: &Content) -> Result<(), String> {
+            if Self::consume_failure(&self.write_failures) {
+                return Err("clipboard temporarily occupied".into());
+            }
             self.copy(content.clone());
             self.writes.fetch_add(1, Ordering::AcqRel);
             Ok(())
@@ -1048,5 +1144,105 @@ mod tests {
         wait(|| pair.contexts[1].status.snapshot().clipboard_bytes > 32 * 1024);
         pair.b.copy(Content::Text("new local copy".into()));
         pair.assert_equal(Content::Text("new local copy".into()));
+    }
+
+    #[test]
+    fn temporary_native_read_failure_retries_the_same_copy() {
+        let pair = Pair::new();
+        pair.select(40);
+        pair.assert_equal(Content::Text("控制端\ntext".into()));
+        pair.b.read_failures.store(2, Ordering::Release);
+        pair.b
+            .copy(Content::Text("copy once while clipboard is busy".into()));
+        pair.assert_equal(Content::Text("copy once while clipboard is busy".into()));
+    }
+
+    #[test]
+    fn temporary_native_write_failure_retries_without_reconnecting() {
+        let pair = Pair::new();
+        pair.select(41);
+        pair.assert_equal(Content::Text("控制端\ntext".into()));
+        pair.b.write_failures.store(2, Ordering::Release);
+        pair.a.copy(Content::Text(
+            "publish after clipboard becomes available".into(),
+        ));
+        pair.assert_equal(Content::Text(
+            "publish after clipboard becomes available".into(),
+        ));
+        pair.b
+            .copy(Content::Text("same connection still works".into()));
+        pair.assert_equal(Content::Text("same connection still works".into()));
+    }
+
+    #[test]
+    fn a_new_local_copy_supersedes_a_remote_write_waiting_for_the_clipboard() {
+        let pair = Pair::new();
+        pair.select(42);
+        pair.assert_equal(Content::Text("控制端\ntext".into()));
+        pair.b.write_failures.store(100, Ordering::Release);
+        pair.a
+            .copy(Content::Text("remote copy waiting to publish".into()));
+        wait(|| {
+            pair.contexts[1]
+                .status
+                .snapshot()
+                .clipboard_state
+                .as_deref()
+                == Some("error")
+        });
+        pair.b.copy(Content::Text("newer local copy wins".into()));
+        pair.assert_equal(Content::Text("newer local copy wins".into()));
+        pair.b.write_failures.store(0, Ordering::Release);
+        thread::sleep(Duration::from_millis(150));
+        pair.assert_equal(Content::Text("newer local copy wins".into()));
+    }
+
+    #[test]
+    fn files_survive_a_temporary_native_write_failure_and_cancel_on_selection_change() {
+        let pair = Pair::new();
+        pair.select(43);
+        pair.assert_equal(Content::Text("控制端\ntext".into()));
+        let source = tempfile::tempdir().unwrap();
+        let path = source.path().join("retry.txt");
+        std::fs::write(&path, "complete file contents").unwrap();
+        pair.b.write_failures.store(2, Ordering::Release);
+        pair.a.copy(Content::Files(vec![path.clone()]));
+        wait(|| {
+            pair.contexts[1].cache.lock().unwrap().is_some()
+                && pair.contexts[1]
+                    .status
+                    .snapshot()
+                    .clipboard_state
+                    .as_deref()
+                    == Some("synced")
+        });
+        let Some(Content::Files(paths)) = pair.b.content() else {
+            panic!()
+        };
+        assert_eq!(
+            std::fs::read_to_string(&paths[0]).unwrap(),
+            "complete file contents"
+        );
+
+        pair.b.write_failures.store(100, Ordering::Release);
+        std::fs::write(&path, "new version that must be cancelled").unwrap();
+        pair.a.copy(Content::Files(vec![path]));
+        wait(|| {
+            pair.contexts[1]
+                .status
+                .snapshot()
+                .clipboard_state
+                .as_deref()
+                == Some("error")
+        });
+        pair.select(0);
+        thread::sleep(Duration::from_millis(100));
+        pair.b.write_failures.store(0, Ordering::Release);
+        thread::sleep(Duration::from_millis(150));
+        assert_eq!(
+            std::fs::read_to_string(&paths[0]).unwrap(),
+            "complete file contents"
+        );
+        assert_eq!(pair.b.content(), Some(Content::Files(paths)));
     }
 }

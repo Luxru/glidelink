@@ -4,8 +4,8 @@
 
 1. 从最新的 `dev` 创建 `feat/<topic>` 或 `fix/<topic>`。
 2. 在功能分支提交相关代码与测试，保留其他尚未提交的工作。
-3. 运行 `cargo test`、`cargo clippy --all-targets -- -D warnings` 和相关平台的编译检查；修改原生输入时，记录 Windows → macOS 实机验证结果或待验证项目。
+3. 运行 `cargo test`、`cargo clippy --all-targets -- -D warnings` 和相关平台的编译检查；屏幕排列改动另运行 `node --test tests/layout-snap.test.cjs`。修改原生输入时，记录 Windows → macOS 实机验证结果或待验证项目。
 4. 审查改动后通过 PR 或本地 `git merge --no-ff <feature-branch>` 合并进 `dev`，保留功能分支的合并记录。
 5. 稳定版本再由 `dev` 合入 `main`。推送、发布及安装包分发按当前任务的授权执行。
 
-Use `dev` for integration and `main` for stable releases. Start `feat/<topic>` or `fix/<topic>` from the current `dev`, commit the related code and tests, validate, and merge into `dev` through a PR or a local `--no-ff` merge. Preserve unrelated uncommitted work. For native input changes, record real Windows → macOS results or list the pending hardware checks. Promote `dev` to `main` for a stable release; push and publish according to the scope authorized for the task.
+Use `dev` for integration and `main` for stable releases. Start `feat/<topic>` or `fix/<topic>` from the current `dev`, commit the related code and tests, validate, and merge into `dev` through a PR or a local `--no-ff` merge. Preserve unrelated uncommitted work. For screen arrangement changes, also run `node --test tests/layout-snap.test.cjs`. For native input changes, record real Windows → macOS results or list the pending hardware checks. Promote `dev` to `main` for a stable release; push and publish according to the scope authorized for the task.

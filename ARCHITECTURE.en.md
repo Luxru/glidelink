@@ -7,6 +7,7 @@ Application 0.1.0, protocol v3, unreleased. The controller captures and routes i
 ## Input
 
 - Both world axes use the controller's screen width as their unit. Each screen is 1 unit wide, with height determined by its aspect ratio.
+- Controller layout drags preview edge snapping and save the nearest adjacent position without overlaps. Offsets along an edge remain adjustable; corner-only contact is avoided. Cancellation or a failed save restores the original position.
 - Pointer messages carry normalized absolute positions at 250 Hz, falling back to 125 Hz under high RTT or RTT variation.
 - Positions, semantic events, and state snapshots share one input model. Adjacent positions may merge; every other message first commits preceding movement, preserving click, drag, and key order.
 - State snapshots run every 500 ms. Switching releases the old target and transfers mouse buttons and Caps state; held keyboard keys must be pressed again.
@@ -41,12 +42,13 @@ Protocol v3 carries the controller hostname in the encrypted `CONFIRM_ACK`. Iden
 
 ## Clipboard
 
-- Enabled by default, with a persistent live toggle at either end. Sync is bidirectional between the controller and the active agent. Entering an agent starts with the controller's current clipboard; inactive agents do not exchange clipboard data.
+- Enabled by default, with a persistent live toggle at either end. Sync is bidirectional between the controller and the most recently selected agent. The first sole connection is selected automatically; switching to another agent starts with the controller's current clipboard. Returning to the host preserves the selection and background transfers; other agents do not exchange clipboard data.
 - Supports plain text, RGBA images, multiple files, and folders. File batches are limited to 1 GB (1,000,000,000 bytes), 10,000 entries, 64 path components, and a 1 MiB manifest. Text is limited to 16 MiB and decoded images to 128 MiB. Symlinks, special files, and names outside the shared Windows/macOS filename subset reject the entire batch.
 - The authenticated input stream carries fresh random keys, a session ID, and an ephemeral TCP port. A separate connection proves possession of those keys and uses ChaCha20-Poly1305 with contiguous sequence numbers. Every replacement connection gets new keys. Frames are limited to 60 KiB and body chunks to 16 KiB.
-- Native clipboard revision counters drive observation; remote writes update the baseline to prevent echoes. Each activation has a fresh token. Switching or disabling discards partial transfers; logical versions resolve concurrent copies, and a newer local copy prevents an older incoming transfer from publishing.
+- Native clipboard revision counters drive observation. A revision is consumed only after a successful read; remote writes update the baseline to prevent echoes. Temporarily occupied clipboards retry reads or publication every 100 ms, with publication retries limited to 5 seconds. New local copies and selection changes cancel pending publication. Each selected device gets a fresh token; disabling, switching to another device, or disconnecting discards partial transfers. Logical versions resolve concurrent copies.
 - Files stream into a private temporary directory. Only a complete validated batch publishes local file paths for pasting into Finder / Explorer. Failed, oversized, or cancelled batches remove their partial cache. The last published cache survives until the next successful sync or application exit; exiting before pasting can invalidate those file paths.
-- Background workers handle OS clipboard access, disk I/O, and transfer independently of input queues. Session shutdown cancels and joins workers. Settings displays waiting, progress, completion, or errors.
+- Background workers handle OS clipboard access, disk I/O, and transfer independently of input queues. Session shutdown cancels and joins workers. Settings shows only the toggle while idle, with status during transfer, after completion, or on failure.
+- Input and clipboard listeners log their complete bound IP and port. Connection failures retain the destination IP and port; clipboard errors are logged without repeating the same error on every retry.
 
 ## Code
 
