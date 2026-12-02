@@ -10,6 +10,11 @@ license = "GPL-3.0-only"
 [features]
 custom-protocol = ["tauri/custom-protocol"]
 
+[[test]]
+name = "macos_clipboard"
+path = "tests/macos_clipboard.rs"
+harness = false
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
@@ -36,6 +41,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Media",
     "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
     "Win32_System_Threading",
     "Win32_System_DataExchange",
     "Win32_Graphics_Gdi",
@@ -46,8 +52,13 @@ windows-sys = { version = "0.59", features = [
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard", "NSPasteboardItem"] }
+image = { version = "0.25", default-features = false, features = ["tiff"] }
 objc2-foundation = { version = "0.3", default-features = false, features = [
     "std",
+    "NSArray",
+    "NSData",
+    "NSURL",
     "NSProcessInfo",
     "NSString",
 ] }

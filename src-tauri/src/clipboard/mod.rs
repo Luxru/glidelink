@@ -1,14 +1,17 @@
 //! Clipboard data uses a separately authenticated TCP stream. Input traffic
 //! never waits for clipboard I/O, directory traversal, or bulk transfer.
 mod content;
+mod deferred;
 mod native;
 
 use crate::config::ConfigHandle;
+use crate::layout::DeviceId;
 use crate::net::io_runtime;
 use crate::net::protocol::{Session, Side};
 use crate::net::stream::FramedStream;
 use crate::status::Status;
-use content::{prepare, Manifest, Prepared, Sink, MAX_META};
+use content::{prepare, Kind, Manifest, Prepared, Sink, MAX_META};
+use deferred::{Completion, Deferred, Format, OFFER_LIFETIME};
 use native::{Backend, Native};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -35,7 +38,10 @@ const CANCEL: u8 = 47;
 const HEARTBEAT: u8 = 48;
 const DONE: u8 = 49;
 const DISABLED: u8 = 50;
-const PROOF: &[u8] = b"rx-switch/clipboard/v2";
+const FETCH: u8 = 51;
+const UNAVAILABLE: u8 = 52;
+const PROOF: &[u8] = b"rx-switch/clipboard/v3";
+const DIRECT_LIMIT: u64 = 64 * 1024;
 const NATIVE_RETRY: Duration = Duration::from_millis(100);
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -146,7 +152,12 @@ impl Worker {
         self.join.as_ref().is_none_or(|j| j.is_finished())
     }
 
-    pub fn listen(ip: IpAddr, context: Context, gate: Gate) -> Result<(Self, Offer), String> {
+    pub fn listen(
+        ip: IpAddr,
+        context: Context,
+        gate: Gate,
+        remote: DeviceId,
+    ) -> Result<(Self, Offer), String> {
         let listener = TcpListener::bind((ip, 0))
             .map_err(|e| format!("clipboard bind on {ip}:0 failed: {e}"))?;
         let address = listener.local_addr().map_err(|e| e.to_string())?;
@@ -164,14 +175,27 @@ impl Worker {
             gate,
             Connection::Listen(listener, offer.clone()),
             Side::Controller,
+            remote,
         )?;
         log::info!("clipboard listening on {address} via TCP");
         Ok((worker, offer))
     }
 
-    pub fn connect(ip: IpAddr, offer: Offer, context: Context, gate: Gate) -> Result<Self, String> {
+    pub fn connect(
+        ip: IpAddr,
+        offer: Offer,
+        context: Context,
+        gate: Gate,
+        remote: DeviceId,
+    ) -> Result<Self, String> {
         io_runtime::handle().map_err(|e| e.to_string())?;
-        Self::spawn(context, gate, Connection::Connect(ip, offer), Side::Agent)
+        Self::spawn(
+            context,
+            gate,
+            Connection::Connect(ip, offer),
+            Side::Agent,
+            remote,
+        )
     }
 
     fn spawn(
@@ -179,7 +203,9 @@ impl Worker {
         gate: Gate,
         connection: Connection,
         side: Side,
+        remote: DeviceId,
     ) -> Result<Self, String> {
+        let local = context.config.snapshot()?.device_id_bytes()?;
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
         let retired = context.retired.clone();
@@ -200,7 +226,20 @@ impl Worker {
                     let (wire, cipher) = connection.authenticate(&context, &stopping).await?;
                     log::debug!("clipboard channel authenticated");
                     let backend = Native::new()?;
-                    sync(wire, cipher, side, &context, &gate, &stopping, backend).await
+                    sync(
+                        wire,
+                        cipher,
+                        Endpoints {
+                            side,
+                            local,
+                            remote,
+                        },
+                        &context,
+                        &gate,
+                        &stopping,
+                        backend,
+                    )
+                    .await
                 });
                 if let Err(e) = result {
                     if !stopping.load(Ordering::Acquire) && gate.epoch() != 0 {
@@ -325,58 +364,129 @@ impl Drop for Worker {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Endpoints {
+    side: Side,
+    local: DeviceId,
+    remote: DeviceId,
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 struct Version {
     clock: u64,
-    side: u8,
+    source: DeviceId,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct TransferId {
+    epoch: u64,
+    version: Version,
+}
+
+impl TransferId {
+    const LEN: usize = 32;
+
+    fn encode(self) -> [u8; Self::LEN] {
+        let mut bytes = [0; Self::LEN];
+        bytes[..8].copy_from_slice(&self.epoch.to_be_bytes());
+        bytes[8..16].copy_from_slice(&self.version.clock.to_be_bytes());
+        bytes[16..].copy_from_slice(&self.version.source);
+        bytes
+    }
+
+    fn split(payload: &[u8]) -> Result<(Self, &[u8]), String> {
+        let (id, body) = payload
+            .split_at_checked(Self::LEN)
+            .ok_or("invalid clipboard transfer ID")?;
+        Ok((
+            Self {
+                epoch: u64::from_be_bytes(id[..8].try_into().unwrap()),
+                version: Version {
+                    clock: u64::from_be_bytes(id[8..16].try_into().unwrap()),
+                    source: id[16..].try_into().unwrap(),
+                },
+            },
+            body,
+        ))
+    }
+
+    fn decode(payload: &[u8]) -> Result<Self, String> {
+        let (id, trailing) = Self::split(payload)?;
+        if !trailing.is_empty() {
+            return Err("invalid clipboard control frame".into());
+        }
+        Ok(id)
+    }
 }
 
 #[derive(Deserialize, Serialize)]
 struct Begin {
-    epoch: u64,
-    version: Version,
+    id: TransferId,
     metadata: usize,
     size: u64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Delivery {
+    Push,
+    OnRead(Format),
+    Background,
+}
+
+fn delivery(manifest: &Manifest) -> Delivery {
+    let format = match manifest.kind {
+        Kind::Files { .. } => return Delivery::Background,
+        Kind::Text => Format::Text,
+        Kind::Image { .. } => Format::Image,
+    };
+    if manifest.size <= DIRECT_LIMIT {
+        Delivery::Push
+    } else {
+        Delivery::OnRead(format)
+    }
+}
+
 struct Outgoing {
+    id: TransferId,
     prepared: Prepared,
     meta_offset: usize,
     sent: u64,
+    allowed: bool,
+    expires: Option<Instant>,
 }
+
 struct Incoming {
     begin: Begin,
     metadata: Vec<u8>,
+    manifest: Option<Manifest>,
     sink: Option<Sink>,
     received: u64,
     started: Instant,
-}
-
-struct Publication {
-    content: content::Content,
-    directory: Option<TempDir>,
-    size: u64,
-    version: Version,
     revision: u64,
-    retry_at: Instant,
-    expires: Instant,
+    delayed: Option<Deferred>,
+    next_install: Instant,
 }
 
 impl Incoming {
-    fn new(begin: Begin) -> Result<Self, String> {
+    fn new(begin: Begin, revision: u64, now: Instant) -> Result<Self, String> {
         if begin.metadata == 0 || begin.metadata > MAX_META || begin.size > content::MAX_BYTES {
             return Err("clipboard manifest exceeds limits".into());
         }
         Ok(Self {
             begin,
             metadata: Vec::new(),
+            manifest: None,
             sink: None,
             received: 0,
-            started: Instant::now(),
+            started: now,
+            revision,
+            delayed: None,
+            next_install: now,
         })
     }
+
     fn metadata(&mut self, bytes: &[u8]) -> Result<(), String> {
-        if self.sink.is_some() || self.metadata.len() + bytes.len() > self.begin.metadata {
+        if self.manifest.is_some() || self.metadata.len() + bytes.len() > self.begin.metadata {
             return Err("invalid clipboard metadata length".into());
         }
         self.metadata.extend_from_slice(bytes);
@@ -386,28 +496,99 @@ impl Incoming {
             if manifest.size != self.begin.size {
                 return Err("clipboard size mismatch".into());
             }
-            self.sink = Some(Sink::new(manifest).map_err(|e| e.to_string())?);
+            manifest.validate().map_err(|e| e.to_string())?;
+            if delivery(&manifest) == Delivery::Push {
+                self.start(&manifest)?;
+            }
+            self.manifest = Some(manifest);
+            self.metadata = Vec::new();
         }
+        Ok(())
+    }
+
+    fn start(&mut self, manifest: &Manifest) -> Result<(), String> {
+        self.sink = Some(Sink::new(manifest.clone()).map_err(|e| e.to_string())?);
+        self.started = Instant::now();
         Ok(())
     }
 }
 
+impl Drop for Incoming {
+    fn drop(&mut self) {
+        if let Some(data) = &self.delayed {
+            data.cancel();
+        }
+    }
+}
+
+struct Publication {
+    id: TransferId,
+    content: Arc<content::Content>,
+    directory: Option<TempDir>,
+    size: u64,
+    revision: u64,
+    retry_at: Instant,
+    expires: Instant,
+}
+
+struct Transport {
+    wire: FramedStream,
+    cipher: Session,
+}
+
+impl Transport {
+    fn send(&mut self, kind: u8, payload: &[u8]) -> Result<(), String> {
+        self.wire
+            .queue(self.cipher.encrypt_packet(kind, payload))
+            .map_err(|e| e.to_string())
+    }
+
+    fn control(&mut self, kind: u8, id: TransferId) -> Result<(), String> {
+        self.send(kind, &id.encode())
+    }
+
+    fn chunk(&mut self, kind: u8, id: TransferId, body: &[u8]) -> Result<(), String> {
+        let mut bytes = Vec::with_capacity(TransferId::LEN + body.len());
+        bytes.extend_from_slice(&id.encode());
+        bytes.extend_from_slice(body);
+        self.send(kind, &bytes)
+    }
+
+    fn receive(&mut self) -> Result<Option<(u8, Vec<u8>)>, String> {
+        self.wire
+            .read_packet()
+            .map_err(|e| e.to_string())?
+            .map(|packet| {
+                self.cipher
+                    .decrypt_packet(&packet)
+                    .map_err(|e| e.to_string())
+            })
+            .transpose()
+    }
+}
+
+fn transfer_current(context: &Context, gate: &Gate, stop: &AtomicBool, epoch: u64) -> bool {
+    gate.epoch() == epoch && context.enabled() && !stop.load(Ordering::Acquire)
+}
+
 async fn sync(
-    mut wire: FramedStream,
-    mut cipher: Session,
-    side: Side,
+    wire: FramedStream,
+    cipher: Session,
+    endpoints: Endpoints,
     context: &Context,
     gate: &Gate,
     stop: &AtomicBool,
     mut backend: impl Backend,
 ) -> Result<(), String> {
-    let is_controller = side == Side::Controller;
-    let side_id = if is_controller { 0 } else { 1 };
+    let mut stream = Transport { wire, cipher };
+    let is_controller = endpoints.side == Side::Controller;
     let mut epoch = 0;
     let mut ready = false;
+    let mut clock = 0;
     let mut version = Version::default();
     let mut revision = backend.revision();
     let mut outgoing: Option<Outgoing> = None;
+    let mut last_sent = None;
     let mut incoming: Option<Incoming> = None;
     let mut publication: Option<Publication> = None;
     let mut next_poll = Instant::now();
@@ -423,6 +604,7 @@ async fn sync(
             epoch = selected;
             ready = false;
             outgoing = None;
+            last_sent = None;
             incoming = None;
             publication = None;
             version = Version::default();
@@ -431,28 +613,27 @@ async fn sync(
             next_poll = Instant::now();
             if epoch != 0 {
                 context.progress("waiting", 0, 0, None);
-                wire.queue(cipher.encrypt_packet(READY, &epoch.to_be_bytes()))
-                    .map_err(|e| e.to_string())?;
+                stream.send(READY, &epoch.to_be_bytes())?;
             } else {
-                wire.queue(cipher.encrypt_packet(DISABLED, &[]))
-                    .map_err(|e| e.to_string())?;
+                stream.send(DISABLED, &[])?;
             }
         }
+
         for _ in 0..16 {
-            let Some(packet) = wire.read_packet().map_err(|e| e.to_string())? else {
+            let Some((kind, payload)) = stream.receive()? else {
                 break;
             };
-            let (kind, payload) = cipher.decrypt_packet(&packet).map_err(|e| e.to_string())?;
-            last_received = Instant::now();
+            let now = Instant::now();
+            last_received = now;
             if kind == HEARTBEAT {
                 continue;
             }
             if kind == DISABLED {
                 ready = false;
                 outgoing = None;
+                last_sent = None;
                 incoming = None;
                 publication = None;
-                version = Version::default();
                 revision = backend.revision();
                 if epoch != 0 {
                     context.progress("waiting", 0, 0, None);
@@ -460,85 +641,155 @@ async fn sync(
                 continue;
             }
             if kind == READY {
-                if payload.len() == 8
-                    && u64::from_be_bytes(payload[..].try_into().unwrap()) == epoch
-                    && epoch != 0
-                    && !ready
-                {
+                if payload.as_slice() == epoch.to_be_bytes() && epoch != 0 && !ready {
                     ready = true;
-                    version = Version::default();
-                    revision = backend.revision();
-                    next_poll = Instant::now();
-                    // Acknowledge the selected epoch even if our READY was
-                    // sent before the other side processed the input state.
-                    wire.queue(cipher.encrypt_packet(READY, &epoch.to_be_bytes()))
-                        .map_err(|e| e.to_string())?;
-                    if is_controller {
-                        pending_initial = true;
-                    }
+                    next_poll = now;
+                    // The other side may have received our READY before selection.
+                    stream.send(READY, &epoch.to_be_bytes())?;
+                    pending_initial = is_controller;
                 }
                 continue;
             }
-            if epoch == 0 || selected != gate.epoch() || !context.enabled() {
+            if !ready || epoch == 0 || !transfer_current(context, gate, stop, epoch) {
                 continue;
             }
+
             match kind {
                 BEGIN => {
                     let begin: Begin =
                         serde_json::from_slice(&payload).map_err(|e| e.to_string())?;
-                    if begin.epoch == epoch
-                        && begin.version > version
-                        && begin.version.side == 1 - side_id
+                    let id = begin.id;
+                    if id.epoch == epoch
+                        && id.version.source == endpoints.remote
+                        && id.version.clock != 0
+                        && id.version.clock < u64::MAX
+                        && id.version > version
                     {
-                        version = begin.version;
+                        clock = clock.max(id.version.clock);
+                        version = id.version;
                         outgoing = None;
+                        last_sent = None;
                         publication = None;
-                        incoming = Some(Incoming::new(begin)?);
-                    } else {
-                        incoming = None;
+                        context.progress("waiting", 0, begin.size, None);
+                        incoming = Some(Incoming::new(begin, revision, now)?);
                     }
                 }
                 META => {
-                    if let Some(transfer) = &mut incoming {
-                        transfer.metadata(&payload)?;
+                    let (id, bytes) = TransferId::split(&payload)?;
+                    if let Some(transfer) =
+                        incoming.as_mut().filter(|transfer| transfer.begin.id == id)
+                    {
+                        transfer.metadata(bytes)?;
+                    }
+                }
+                FETCH => {
+                    let requested = TransferId::decode(&payload)?;
+                    match outgoing
+                        .as_mut()
+                        .filter(|transfer| transfer.id == requested)
+                    {
+                        Some(transfer) if transfer.allowed => {}
+                        Some(transfer) if transfer.expires.is_none_or(|expires| now < expires) => {
+                            transfer.allowed = true;
+                            context.progress("sending", 0, transfer.prepared.manifest.size, None);
+                        }
+                        _ if requested.epoch == epoch => stream.control(UNAVAILABLE, requested)?,
+                        _ => {}
                     }
                 }
                 DATA => {
-                    if let Some(transfer) = &mut incoming {
+                    let (id, body) = TransferId::split(&payload)?;
+                    if let Some(transfer) =
+                        incoming.as_mut().filter(|transfer| transfer.begin.id == id)
+                    {
                         let sink = transfer
                             .sink
                             .as_mut()
-                            .ok_or("clipboard data before metadata")?;
-                        sink.write(&payload).map_err(|e| e.to_string())?;
-                        transfer.received += payload.len() as u64;
+                            .ok_or("clipboard data before request or metadata")?;
+                        sink.write(body).map_err(|e| e.to_string())?;
+                        transfer.received += body.len() as u64;
                         context.progress("receiving", transfer.received, transfer.begin.size, None);
                     }
                 }
                 END => {
-                    if let Some(transfer) = incoming.take() {
-                        let sink = transfer.sink.ok_or("incomplete clipboard metadata")?;
+                    let id = TransferId::decode(&payload)?;
+                    if incoming
+                        .as_ref()
+                        .is_some_and(|transfer| transfer.begin.id == id)
+                    {
+                        let mut transfer = incoming.take().unwrap();
+                        let sink = transfer
+                            .sink
+                            .take()
+                            .ok_or("incomplete clipboard metadata")?;
                         let (content, directory) = sink.finish().map_err(|e| e.to_string())?;
+                        let content = if let Some(data) = &transfer.delayed {
+                            if backend.revision() != transfer.revision
+                                || !transfer_current(context, gate, stop, epoch)
+                            {
+                                continue;
+                            }
+                            match data.fulfill(content) {
+                                Completion::Cached => {
+                                    context.progress(
+                                        "synced",
+                                        transfer.begin.size,
+                                        transfer.begin.size,
+                                        None,
+                                    );
+                                    stream.control(DONE, id)?;
+                                    continue;
+                                }
+                                Completion::Publish(content) => content,
+                                Completion::Ignored => continue,
+                            }
+                        } else {
+                            Arc::new(content)
+                        };
                         publication = Some(Publication {
+                            id,
                             content,
                             directory,
                             size: transfer.begin.size,
-                            version: transfer.begin.version,
-                            revision,
-                            retry_at: Instant::now(),
-                            expires: Instant::now() + PUBLISH_TIMEOUT,
+                            revision: transfer.revision,
+                            retry_at: now,
+                            expires: now + PUBLISH_TIMEOUT,
                         });
                     }
                 }
-                CANCEL => {
-                    incoming = None;
-                    publication = None;
+                CANCEL | UNAVAILABLE => {
+                    let id = TransferId::decode(&payload)?;
+                    if let Some(transfer) =
+                        incoming.as_ref().filter(|transfer| transfer.begin.id == id)
+                    {
+                        if kind == UNAVAILABLE
+                            && (transfer.sink.is_some()
+                                || transfer.delayed.as_ref().is_some_and(Deferred::requested))
+                        {
+                            context.progress("error", 0, 0, Some("clipboard offer expired".into()));
+                        } else {
+                            context.progress("waiting", 0, 0, None);
+                        }
+                        incoming = None;
+                    }
+                    if publication.as_ref().is_some_and(|item| item.id == id) {
+                        publication = None;
+                    }
+                    if outgoing.as_ref().is_some_and(|transfer| transfer.id == id) {
+                        outgoing = None;
+                        last_sent = None;
+                    }
                 }
                 DONE => {
-                    context.progress("synced", 0, 0, None);
+                    if last_sent == Some(TransferId::decode(&payload)?) {
+                        context.progress("synced", 0, 0, None);
+                        last_sent = None;
+                    }
                 }
                 _ => return Err("unexpected clipboard message".into()),
             }
         }
+
         let now = Instant::now();
         if ready && epoch != 0 && now >= next_poll {
             next_poll = now + NATIVE_RETRY;
@@ -546,93 +797,144 @@ async fn sync(
             if pending_initial || current != revision {
                 let snapshot = {
                     let _access = context.access.lock().unwrap_or_else(|e| e.into_inner());
-                    backend.read().and_then(|content| {
-                        if backend.revision() == current {
-                            Ok(content)
-                        } else {
-                            Err("clipboard changed while reading; retrying".into())
-                        }
-                    })
-                };
-                // Do not consume the revision on an OS read failure. In
-                // particular, OpenClipboard may be busy just after a copy.
-                let prepared = snapshot.map(|content| {
-                    pending_initial = false;
-                    revision = current;
-                    incoming = None;
-                    outgoing = None;
-                    publication = None;
-                    content
-                        .map(|c| {
-                            prepare(c, || {
-                                stop.load(Ordering::Acquire)
-                                    || gate.epoch() != epoch
-                                    || !context.enabled()
-                            })
-                            .map_err(|e| e.to_string())
+                    if backend.is_remote() {
+                        // Never read our own promised formats or re-export an
+                        // imported clipboard to a different device.
+                        Ok((true, None))
+                    } else {
+                        backend.read().and_then(|content| {
+                            if backend.revision() == current {
+                                Ok((false, content))
+                            } else {
+                                Err("clipboard changed while reading; retrying".into())
+                            }
                         })
-                        .transpose()
-                });
-                if prepared.is_ok() {
-                    wire.queue(cipher.encrypt_packet(CANCEL, &[]))
-                        .map_err(|e| e.to_string())?;
-                }
-                match prepared.and_then(|result| result) {
-                    Ok(Some(prepared)) => {
-                        if stop.load(Ordering::Acquire) || gate.epoch() != epoch {
-                            continue;
-                        }
-                        version = Version {
-                            clock: version
-                                .clock
-                                .checked_add(1)
-                                .ok_or("clipboard clock exhausted")?,
-                            side: side_id,
-                        };
-                        let begin = Begin {
-                            epoch,
-                            version,
-                            metadata: prepared.metadata.len(),
-                            size: prepared.manifest.size,
-                        };
-                        wire.queue(cipher.encrypt_packet(
-                            BEGIN,
-                            &serde_json::to_vec(&begin).map_err(|e| e.to_string())?,
-                        ))
-                        .map_err(|e| e.to_string())?;
-                        context.progress("sending", 0, prepared.manifest.size, None);
-                        outgoing = Some(Outgoing {
-                            prepared,
-                            meta_offset: 0,
-                            sent: 0,
-                        });
                     }
-                    Ok(None) => {}
-                    Err(e) => {
-                        if gate.epoch() == epoch
-                            && context.enabled()
-                            && !stop.load(Ordering::Acquire)
-                        {
-                            context.progress("error", 0, 0, Some(e));
+                };
+                match snapshot {
+                    Ok((is_remote, content)) => {
+                        pending_initial = false;
+                        revision = current;
+                        if !is_remote {
+                            if let Some(transfer) = incoming.take() {
+                                stream.control(CANCEL, transfer.begin.id)?;
+                            }
+                            publication = None;
+                            if let Some(id) = last_sent.take() {
+                                stream.control(CANCEL, id)?;
+                            }
+                            outgoing = None;
+                            if let Some(content) = content {
+                                clock = clock.checked_add(1).ok_or("clipboard clock exhausted")?;
+                                version = Version {
+                                    clock,
+                                    source: endpoints.local,
+                                };
+                                let id = TransferId { epoch, version };
+                                match prepare(content, || {
+                                    !transfer_current(context, gate, stop, epoch)
+                                }) {
+                                    Ok(prepared)
+                                        if transfer_current(context, gate, stop, epoch) =>
+                                    {
+                                        let mode = delivery(&prepared.manifest);
+                                        let size = prepared.manifest.size;
+                                        let begin = Begin {
+                                            id,
+                                            metadata: prepared.metadata.len(),
+                                            size,
+                                        };
+                                        stream.send(
+                                            BEGIN,
+                                            &serde_json::to_vec(&begin)
+                                                .map_err(|e| e.to_string())?,
+                                        )?;
+                                        if mode == Delivery::Push {
+                                            context.progress("sending", 0, size, None);
+                                        } else {
+                                            context.progress("waiting", 0, size, None);
+                                        }
+                                        last_sent = Some(id);
+                                        outgoing = Some(Outgoing {
+                                            id,
+                                            prepared,
+                                            allowed: mode == Delivery::Push,
+                                            meta_offset: 0,
+                                            sent: 0,
+                                            expires: matches!(mode, Delivery::OnRead(_))
+                                                .then_some(now + OFFER_LIFETIME),
+                                        });
+                                    }
+                                    Err(error) if transfer_current(context, gate, stop, epoch) => {
+                                        context.progress("error", 0, 0, Some(error.to_string()));
+                                    }
+                                    _ => {}
+                                }
+                            }
                         }
                     }
+                    Err(error) if transfer_current(context, gate, stop, epoch) => {
+                        // Keep the old revision so an occupied OS clipboard is retried.
+                        context.progress("error", 0, 0, Some(error));
+                    }
+                    Err(_) => {}
                 }
             }
         }
+
+        if let Some(transfer) = &mut incoming {
+            if backend.revision() != transfer.revision
+                || transfer.delayed.as_ref().is_some_and(Deferred::cancelled)
+            {
+                stream.control(CANCEL, transfer.begin.id)?;
+                incoming = None;
+            } else if let Some(manifest) = transfer
+                .manifest
+                .as_ref()
+                .filter(|_| transfer.sink.is_none())
+            {
+                let mode = delivery(manifest);
+                if let Delivery::OnRead(format) = mode {
+                    if transfer.delayed.is_none() && now >= transfer.next_install {
+                        let _access = context.access.lock().unwrap_or_else(|e| e.into_inner());
+                        if transfer_current(context, gate, stop, epoch) {
+                            let data = Deferred::new(transfer.started);
+                            match backend.install(format, data.clone(), transfer.revision) {
+                                Ok(Some(new_revision)) => {
+                                    revision = new_revision;
+                                    transfer.revision = revision;
+                                    transfer.delayed = Some(data);
+                                }
+                                Ok(None) => {}
+                                Err(error) => {
+                                    transfer.next_install = now + NATIVE_RETRY;
+                                    context.progress("error", 0, transfer.begin.size, Some(error));
+                                }
+                            }
+                        }
+                    }
+                }
+                let should_fetch = mode == Delivery::Background
+                    || transfer.delayed.as_ref().is_some_and(Deferred::requested);
+                if should_fetch && transfer_current(context, gate, stop, epoch) {
+                    let manifest = manifest.clone();
+                    transfer.start(&manifest)?;
+                    stream.control(FETCH, transfer.begin.id)?;
+                    context.progress("receiving", 0, transfer.begin.size, None);
+                } else if now.saturating_duration_since(transfer.started) >= OFFER_LIFETIME {
+                    stream.control(CANCEL, transfer.begin.id)?;
+                    incoming = None;
+                }
+            }
+        }
+
         if publication.as_ref().is_some_and(|p| now >= p.retry_at) {
             let mut pending = publication.take().unwrap();
-            let lock = context.access.lock().unwrap_or_else(|e| e.into_inner());
-            // A newer local copy or a different selected device always wins,
-            // including while retrying a temporarily occupied clipboard.
-            if gate.epoch() == epoch
-                && context.enabled()
-                && !stop.load(Ordering::Acquire)
-                && version == pending.version
-                && backend.revision() == pending.revision
-            {
-                match backend.write(&pending.content) {
-                    Ok(()) => {
-                        revision = backend.revision();
+            let access = context.access.lock().unwrap_or_else(|e| e.into_inner());
+            if transfer_current(context, gate, stop, epoch) && version == pending.id.version {
+                match backend.write(&pending.content, pending.revision) {
+                    Ok(Some(new_revision)) => {
+                        revision = new_revision;
                         let previous = std::mem::replace(
                             &mut *context
                                 .cache
@@ -640,23 +942,16 @@ async fn sync(
                                 .map_err(|_| "clipboard cache lock poisoned")?,
                             pending.directory,
                         );
-                        drop(lock);
+                        drop(access);
                         drop(previous);
-                        if gate.epoch() == epoch
-                            && context.enabled()
-                            && !stop.load(Ordering::Acquire)
-                        {
+                        if transfer_current(context, gate, stop, epoch) {
                             context.progress("synced", pending.size, pending.size, None);
-                            wire.queue(cipher.encrypt_packet(DONE, &[]))
-                                .map_err(|e| e.to_string())?;
+                            stream.control(DONE, pending.id)?;
                         }
                     }
+                    Ok(None) => {}
                     Err(error) => {
-                        drop(lock);
-                        if gate.epoch() == epoch
-                            && context.enabled()
-                            && !stop.load(Ordering::Acquire)
-                        {
+                        if transfer_current(context, gate, stop, epoch) {
                             context.progress("error", 0, pending.size, Some(error));
                         }
                         if now < pending.expires {
@@ -667,31 +962,35 @@ async fn sync(
                 }
             }
         }
-        // At most two queued bulk frames. Clipboard uses its own socket and
-        // background thread; memory stays bounded even with a 1 GB batch.
-        if wire.queue_depth() < 2 {
+
+        if outgoing.as_ref().is_some_and(|transfer| {
+            !transfer.allowed && transfer.expires.is_some_and(|expires| now >= expires)
+        }) {
+            let expired = outgoing.take().unwrap();
+            stream.control(UNAVAILABLE, expired.id)?;
+            last_sent = None;
+        }
+        if stream.wire.queue_depth() < 2 {
             if let Some(transfer) = &mut outgoing {
                 if transfer.meta_offset < transfer.prepared.metadata.len() {
                     let end = (transfer.meta_offset + CHUNK).min(transfer.prepared.metadata.len());
-                    wire.queue(cipher.encrypt_packet(
+                    stream.chunk(
                         META,
+                        transfer.id,
                         &transfer.prepared.metadata[transfer.meta_offset..end],
-                    ))
-                    .map_err(|e| e.to_string())?;
+                    )?;
                     transfer.meta_offset = end;
-                } else {
+                } else if transfer.allowed {
                     let mut bytes = [0; CHUNK];
                     match transfer.prepared.source.read(&mut bytes) {
                         Ok(0) if transfer.sent == transfer.prepared.manifest.size => {
-                            wire.queue(cipher.encrypt_packet(END, &[]))
-                                .map_err(|e| e.to_string())?;
+                            stream.control(END, transfer.id)?;
                             outgoing = None;
                         }
                         Ok(0) => return Err("source file changed during clipboard transfer".into()),
                         Ok(n) => {
                             transfer.sent += n as u64;
-                            wire.queue(cipher.encrypt_packet(DATA, &bytes[..n]))
-                                .map_err(|e| e.to_string())?;
+                            stream.chunk(DATA, transfer.id, &bytes[..n])?;
                             context.progress(
                                 "sending",
                                 transfer.sent,
@@ -699,37 +998,44 @@ async fn sync(
                                 None,
                             );
                         }
-                        Err(e) => {
+                        Err(error) => {
+                            stream.control(CANCEL, transfer.id)?;
                             outgoing = None;
-                            wire.queue(cipher.encrypt_packet(CANCEL, &[]))
-                                .map_err(|e| e.to_string())?;
-                            context.progress("error", 0, 0, Some(e.to_string()));
+                            last_sent = None;
+                            context.progress("error", 0, 0, Some(error.to_string()));
                         }
                     }
                 }
             }
         }
+
         if incoming
             .as_ref()
-            .is_some_and(|t| t.started.elapsed() > Duration::from_secs(600))
+            .is_some_and(|transfer| transfer.started.elapsed() > Duration::from_secs(600))
         {
             return Err("clipboard transfer timed out".into());
         }
-        if now.duration_since(last_received) > Duration::from_secs(10) {
+        if now.saturating_duration_since(last_received) > Duration::from_secs(10) {
             return Err("clipboard connection timed out".into());
         }
-        if now.duration_since(last_heartbeat) >= Duration::from_millis(500) {
-            wire.queue(cipher.encrypt_packet(HEARTBEAT, &[]))
-                .map_err(|e| e.to_string())?;
+        if now.saturating_duration_since(last_heartbeat) >= Duration::from_millis(500) {
+            stream.send(HEARTBEAT, &[])?;
             last_heartbeat = now;
         }
-        wire.flush().map_err(|e| e.to_string())?;
-        let delay = if outgoing.is_some() && wire.queue_depth() < 2 {
+        stream.wire.flush().map_err(|e| e.to_string())?;
+        let sending = outgoing.as_ref().is_some_and(|transfer| {
+            transfer.allowed || transfer.meta_offset < transfer.prepared.metadata.len()
+        });
+        let delay = if sending && stream.wire.queue_depth() < 2 {
             Duration::from_millis(2)
         } else {
             io_runtime::CONTROL_CHECK
         };
-        wire.wait_ready(delay).await.map_err(|e| e.to_string())?;
+        stream
+            .wire
+            .wait_ready(delay)
+            .await
+            .map_err(|e| e.to_string())?;
     }
 }
 
@@ -740,10 +1046,16 @@ mod tests {
     use content::Content;
     use std::sync::atomic::AtomicU64;
 
+    struct ClipboardState {
+        content: Option<Content>,
+        revision: u64,
+        remote: bool,
+        delayed: Option<(Format, Deferred)>,
+    }
+
     #[derive(Clone)]
     struct Memory {
-        content: Arc<Mutex<Option<Content>>>,
-        revision: Arc<AtomicU64>,
+        state: Arc<Mutex<ClipboardState>>,
         writes: Arc<AtomicU64>,
         read_failures: Arc<AtomicU64>,
         write_failures: Arc<AtomicU64>,
@@ -752,20 +1064,40 @@ mod tests {
     impl Memory {
         fn new(text: &str) -> Self {
             Self {
-                content: Arc::new(Mutex::new(Some(Content::Text(text.into())))),
-                revision: Arc::new(AtomicU64::new(1)),
+                state: Arc::new(Mutex::new(ClipboardState {
+                    content: Some(Content::Text(text.into())),
+                    revision: 1,
+                    remote: false,
+                    delayed: None,
+                })),
                 writes: Arc::new(AtomicU64::new(0)),
                 read_failures: Arc::new(AtomicU64::new(0)),
                 write_failures: Arc::new(AtomicU64::new(0)),
             }
         }
+
         fn copy(&self, content: Content) {
-            *self.content.lock().unwrap() = Some(content);
-            self.revision.fetch_add(1, Ordering::AcqRel);
+            let mut state = self.state.lock().unwrap();
+            if let Some((_, data)) = state.delayed.take() {
+                data.cancel();
+            }
+            state.content = Some(content);
+            state.revision += 1;
+            state.remote = false;
         }
+
         fn content(&self) -> Option<Content> {
-            self.content.lock().unwrap().clone()
+            let state = self.state.lock().unwrap();
+            match &state.delayed {
+                Some((_, data)) => data.cached().map(|content| (*content).clone()),
+                None => state.content.clone(),
+            }
         }
+
+        fn provider(&self) -> Option<(Format, Deferred)> {
+            self.state.lock().unwrap().delayed.clone()
+        }
+
         fn consume_failure(counter: &AtomicU64) -> bool {
             let mut remaining = counter.load(Ordering::Acquire);
             while remaining != 0 {
@@ -785,21 +1117,63 @@ mod tests {
 
     impl Backend for Memory {
         fn revision(&self) -> u64 {
-            self.revision.load(Ordering::Acquire)
+            self.state.lock().unwrap().revision
         }
+
+        fn is_remote(&self) -> bool {
+            self.state.lock().unwrap().remote
+        }
+
         fn read(&mut self) -> Result<Option<Content>, String> {
+            assert!(
+                self.provider().is_none(),
+                "observing the clipboard must not fetch a remote promise"
+            );
             if Self::consume_failure(&self.read_failures) {
                 return Err("clipboard temporarily occupied".into());
             }
             Ok(self.content())
         }
-        fn write(&mut self, content: &Content) -> Result<(), String> {
+
+        fn write(
+            &mut self,
+            content: &Content,
+            expected_revision: u64,
+        ) -> Result<Option<u64>, String> {
+            let mut state = self.state.lock().unwrap();
+            if state.revision != expected_revision {
+                return Ok(None);
+            }
             if Self::consume_failure(&self.write_failures) {
                 return Err("clipboard temporarily occupied".into());
             }
-            self.copy(content.clone());
+            if let Some((_, data)) = state.delayed.take() {
+                data.cancel();
+            }
+            state.content = Some(content.clone());
+            state.remote = true;
+            state.revision += 1;
             self.writes.fetch_add(1, Ordering::AcqRel);
-            Ok(())
+            Ok(Some(state.revision))
+        }
+
+        fn install(
+            &mut self,
+            format: Format,
+            data: Deferred,
+            expected_revision: u64,
+        ) -> Result<Option<u64>, String> {
+            let mut state = self.state.lock().unwrap();
+            if state.revision != expected_revision {
+                return Ok(None);
+            }
+            if let Some((_, data)) = state.delayed.replace((format, data)) {
+                data.cancel();
+            }
+            state.content = None;
+            state.remote = true;
+            state.revision += 1;
+            Ok(Some(state.revision))
         }
     }
 
@@ -861,7 +1235,11 @@ mod tests {
                         FramedStream::with_max_frame(socket, context.status.clone(), FRAME)
                             .unwrap(),
                         cipher,
-                        side,
+                        Endpoints {
+                            side,
+                            local: [i as u8 + 1; 16],
+                            remote: [2 - i as u8; 16],
+                        },
                         &context,
                         &gate,
                         &stopping,
@@ -896,7 +1274,15 @@ mod tests {
         fn drop(&mut self) {
             self.stop.store(true, Ordering::Release);
             for worker in self.workers.drain(..) {
-                let _ = worker.join().unwrap();
+                match worker.join().unwrap() {
+                    Ok(()) => {}
+                    Err(error)
+                        if matches!(error.as_str(), "unexpected end of file" | "early eof") => {}
+                    Err(error) if !thread::panicking() => {
+                        panic!("clipboard worker failed: {error}")
+                    }
+                    Err(_) => {}
+                }
             }
         }
     }
@@ -927,7 +1313,234 @@ mod tests {
         thread::sleep(Duration::from_millis(150));
         assert_ne!(pair.a.content(), pair.b.content());
         pair.select(101);
-        pair.assert_equal(Content::Text("被控端 → controller\n😀".into()));
+        pair.a.copy(Content::Text("fresh controller copy".into()));
+        pair.assert_equal(Content::Text("fresh controller copy".into()));
+    }
+
+    #[test]
+    fn stale_duplicate_and_foreign_frames_cannot_replace_the_current_transfer() {
+        let directory = tempfile::tempdir().unwrap();
+        let context = Context {
+            config: ConfigHandle::new(directory.path().join("settings.json"), AppConfig::default()),
+            status: Status::default(),
+            cache: Default::default(),
+            retired: Default::default(),
+            access: Default::default(),
+        };
+        let local = [1; 16];
+        let remote = [2; 16];
+        let gate = Gate::default();
+        let epoch = 116;
+        gate.set(epoch);
+        let backend = Memory::new("keep local");
+        let stop = Arc::new(AtomicBool::new(false));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        let offer = Offer {
+            port: 1,
+            sid: rand::random(),
+            c2a: rand::random(),
+            a2c: rand::random(),
+        };
+        let peer_cipher = offer.cipher(Side::Controller);
+        let agent_cipher = offer.cipher(Side::Agent);
+        let agent_wire =
+            FramedStream::with_max_frame(socket, context.status.clone(), FRAME).unwrap();
+        let agent = {
+            let gate = gate.clone();
+            let context = context.clone();
+            let stop = stop.clone();
+            let backend = backend.clone();
+            thread::spawn(move || {
+                io_runtime::run(sync(
+                    agent_wire,
+                    agent_cipher,
+                    Endpoints {
+                        side: Side::Agent,
+                        local,
+                        remote,
+                    },
+                    &context,
+                    &gate,
+                    &stop,
+                    backend,
+                ))
+            })
+        };
+        let mut peer = Transport {
+            wire: FramedStream::with_max_frame(peer, Status::default(), FRAME).unwrap(),
+            cipher: peer_cipher,
+        };
+
+        fn next_kind(peer: &mut Transport, expected: u8) -> Vec<u8> {
+            let mut payload = None;
+            wait(|| {
+                while let Some((kind, bytes)) = peer.receive().unwrap() {
+                    if kind == expected {
+                        payload = Some(bytes);
+                        return true;
+                    }
+                }
+                false
+            });
+            payload.unwrap()
+        }
+
+        fn announce(peer: &mut Transport, id: TransferId, prepared: &Prepared) {
+            let begin = Begin {
+                id,
+                metadata: prepared.metadata.len(),
+                size: prepared.manifest.size,
+            };
+            peer.send(BEGIN, &serde_json::to_vec(&begin).unwrap())
+                .unwrap();
+        }
+
+        assert_eq!(next_kind(&mut peer, READY), epoch.to_be_bytes());
+        peer.send(READY, &epoch.to_be_bytes()).unwrap();
+        let content = Content::Text("valid remote version".into());
+        let prepared = prepare(content.clone(), || false).unwrap();
+        let valid = TransferId {
+            epoch,
+            version: Version {
+                clock: 17,
+                source: remote,
+            },
+        };
+        let stale_epoch = TransferId {
+            epoch: epoch - 1,
+            version: Version {
+                clock: 500,
+                source: remote,
+            },
+        };
+        let foreign = TransferId {
+            epoch,
+            version: Version {
+                clock: 900,
+                source: [9; 16],
+            },
+        };
+        announce(&mut peer, valid, &prepared);
+        peer.chunk(META, valid, &prepared.metadata).unwrap();
+        announce(&mut peer, valid, &prepared);
+        for stale in [stale_epoch, foreign] {
+            announce(&mut peer, stale, &prepared);
+            peer.chunk(META, stale, &prepared.metadata).unwrap();
+            peer.chunk(DATA, stale, b"unrelated payload").unwrap();
+            peer.control(CANCEL, stale).unwrap();
+            peer.control(END, stale).unwrap();
+        }
+        peer.chunk(DATA, valid, b"valid remote version").unwrap();
+        peer.control(END, valid).unwrap();
+        peer.wire.flush().unwrap();
+        assert_eq!(
+            TransferId::decode(&next_kind(&mut peer, DONE)).unwrap(),
+            valid
+        );
+        assert_eq!(backend.content(), Some(content));
+
+        backend.copy(Content::Text("subsequent local copy".into()));
+        let local_copy: Begin = serde_json::from_slice(&next_kind(&mut peer, BEGIN)).unwrap();
+        assert_eq!(
+            local_copy.id,
+            TransferId {
+                epoch,
+                version: Version {
+                    clock: 18,
+                    source: local
+                }
+            }
+        );
+        stop.store(true, Ordering::Release);
+        agent.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn direct_limit_is_inclusive_and_larger_content_waits_for_a_read() {
+        let pair = Pair::new();
+        pair.select(110);
+        pair.assert_equal(Content::Text("控制端\ntext".into()));
+
+        let direct = Content::Text("x".repeat(DIRECT_LIMIT as usize));
+        pair.a.copy(direct.clone());
+        pair.assert_equal(direct);
+        assert!(pair.b.provider().is_none());
+
+        let large = Content::Text("x".repeat(DIRECT_LIMIT as usize + 1));
+        pair.a.copy(large.clone());
+        wait(|| pair.b.provider().is_some());
+        let (format, provider) = pair.b.provider().unwrap();
+        assert_eq!(format, Format::Text);
+        thread::sleep(Duration::from_millis(160));
+        assert!(!provider.requested());
+        assert!(pair.b.content().is_none());
+        assert_eq!(pair.contexts[1].status.snapshot().clipboard_bytes, 0);
+        assert_eq!(provider.read().as_deref(), Some(&large));
+        assert_eq!(provider.read().as_deref(), Some(&large));
+        pair.assert_equal(large);
+    }
+
+    #[test]
+    fn an_unread_image_is_cancelled_on_device_switch_and_reconnect() {
+        let pair = Pair::new();
+        pair.select(111);
+        pair.assert_equal(Content::Text("控制端\ntext".into()));
+        let image = Content::Image {
+            width: 129,
+            height: 129,
+            rgba: vec![42; 129 * 129 * 4],
+        };
+        pair.a.copy(image.clone());
+        wait(|| pair.b.provider().is_some());
+        let (format, old) = pair.b.provider().unwrap();
+        assert_eq!(format, Format::Image);
+
+        pair.select(0);
+        wait(|| old.cancelled());
+        assert!(old.read().is_none());
+        pair.select(112);
+        wait(|| pair.b.provider().is_some_and(|(_, data)| !data.cancelled()));
+        let (_, fresh) = pair.b.provider().unwrap();
+        assert_eq!(fresh.read().as_deref(), Some(&image));
+        assert!(old.read().is_none());
+    }
+
+    #[test]
+    fn a_new_local_copy_replaces_a_not_yet_requested_offer() {
+        let pair = Pair::new();
+        pair.select(113);
+        pair.assert_equal(Content::Text("控制端\ntext".into()));
+        pair.a
+            .copy(Content::Text("x".repeat(DIRECT_LIMIT as usize + 1)));
+        wait(|| pair.b.provider().is_some());
+        let (_, provider) = pair.b.provider().unwrap();
+        pair.b.copy(Content::Text("local or Handoff copy".into()));
+        assert!(provider.read().is_none());
+        pair.assert_equal(Content::Text("local or Handoff copy".into()));
+    }
+
+    #[test]
+    fn imported_content_is_not_read_or_forwarded_after_selection_changes() {
+        let pair = Pair::new();
+        pair.select(114);
+        pair.assert_equal(Content::Text("控制端\ntext".into()));
+        let large = Content::Text("x".repeat(DIRECT_LIMIT as usize + 1));
+        pair.b.copy(large.clone());
+        wait(|| pair.a.provider().is_some());
+
+        pair.select(0);
+        let (_, old) = pair.a.provider().unwrap();
+        wait(|| old.cancelled());
+        pair.b.copy(Content::Text("other target clipboard".into()));
+        pair.select(115);
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            pair.b.content(),
+            Some(Content::Text("other target clipboard".into()))
+        );
+        assert!(old.read().is_none());
     }
 
     #[test]
@@ -1009,7 +1622,10 @@ mod tests {
         let pair = Pair::new();
         pair.select(20);
         pair.assert_equal(Content::Text("控制端\ntext".into()));
-        pair.a.copy(Content::Text("x".repeat(2 * 1024 * 1024)));
+        let source = tempfile::tempdir().unwrap();
+        let path = source.path().join("pending.bin");
+        std::fs::write(&path, vec![7; 2 * 1024 * 1024]).unwrap();
+        pair.a.copy(Content::Files(vec![path]));
         wait(|| pair.contexts[1].status.snapshot().clipboard_bytes > 32 * 1024);
         pair.select(0);
         thread::sleep(Duration::from_millis(100));
@@ -1141,8 +1757,12 @@ mod tests {
         pair.select(30);
         pair.assert_equal(Content::Text("控制端\ntext".into()));
         pair.a.copy(Content::Text("x".repeat(2 * 1024 * 1024)));
+        wait(|| pair.b.provider().is_some());
+        let (_, provider) = pair.b.provider().unwrap();
+        let paste = thread::spawn(move || provider.read());
         wait(|| pair.contexts[1].status.snapshot().clipboard_bytes > 32 * 1024);
         pair.b.copy(Content::Text("new local copy".into()));
+        assert!(paste.join().unwrap().is_none());
         pair.assert_equal(Content::Text("new local copy".into()));
     }
 

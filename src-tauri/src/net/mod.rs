@@ -362,6 +362,7 @@ impl PeerSession {
                     self.link.wire.local_ip().map_err(|e| e.to_string())?,
                     context.clone(),
                     self.clipboard_gate.clone(),
+                    self.device_id,
                 ) {
                     Ok((worker, offer)) => {
                         self.clipboard_worker = Some(worker);
@@ -1261,6 +1262,7 @@ async fn run_agent(
                         offer,
                         context.clone(),
                         clipboard_gate.clone(),
+                        accept.device_id,
                     )?);
                 }
                 continue;
